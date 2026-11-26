@@ -19,6 +19,7 @@ import CheckCircleOutlineIcon from "@mui/icons-material/CheckCircleOutline";
 import BlockOutlinedIcon from "@mui/icons-material/BlockOutlined";
 
 import { colorTokens, radiusTokens, shadowTokens } from "../../../app/theme/tokens";
+import { useAuth } from "../../auth";
 import { useUsersList, useToggleUserStatus } from "../hooks/useUsers";
 import { useRolesList } from "../../roles/hooks/useRoles";
 import { UserListItem } from "../types/users.types";
@@ -29,6 +30,14 @@ import { UserEffectiveAccessDialog } from "../components/UserEffectiveAccessDial
 export const UserAccountsPage: React.FC = () => {
   const navigate = useNavigate();
   const location = useLocation();
+  const { user: currentUser } = useAuth();
+
+  const isSuperAdmin = Boolean(currentUser?.is_superuser || currentUser?.role === "SUPER_ADMIN");
+  const userPerms = currentUser?.permissions || [];
+  const canCreateUser =
+    isSuperAdmin ||
+    userPerms.includes("*.*") ||
+    ["admin.create", "admin.manage", "users.create", "users.manage"].some((p) => userPerms.includes(p));
 
   const [search, setSearch] = useState("");
   const [roleFilter, setRoleFilter] = useState("");
@@ -38,20 +47,6 @@ export const UserAccountsPage: React.FC = () => {
   // Success toast from CreateUserPage
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
-  useEffect(() => {
-    if (location.state?.toastMessage) {
-      setToastMessage(location.state.toastMessage);
-      window.history.replaceState({}, document.title);
-    }
-  }, [location.state]);
-
-  // Drawer / Dialog states (Drawer only used for editing existing users)
-  const [drawerOpen, setDrawerOpen] = useState(false);
-  const [userToEdit, setUserToEdit] = useState<UserListItem | null>(null);
-
-  const [accessDialogOpen, setAccessDialogOpen] = useState(false);
-  const [inspectedUser, setInspectedUser] = useState<UserListItem | null>(null);
-
   const { data: usersData, isLoading, refetch } = useUsersList({
     search: search.trim() || undefined,
     role: roleFilter || undefined,
@@ -59,6 +54,29 @@ export const UserAccountsPage: React.FC = () => {
     page,
     page_size: 15,
   });
+
+  useEffect(() => {
+    if (location.state?.toastMessage || location.state?.createdUserId) {
+      if (location.state?.toastMessage) {
+        setToastMessage(location.state.toastMessage);
+      }
+      if (location.state?.createdUserId) {
+        setSearch("");
+        setRoleFilter("");
+        setStatusFilter("");
+        setPage(1);
+        refetch();
+      }
+      window.history.replaceState({}, document.title);
+    }
+  }, [location.state, refetch]);
+
+  // Drawer / Dialog states (Drawer only used for editing existing users)
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [userToEdit, setUserToEdit] = useState<UserListItem | null>(null);
+
+  const [accessDialogOpen, setAccessDialogOpen] = useState(false);
+  const [inspectedUser, setInspectedUser] = useState<UserListItem | null>(null);
 
   const { data: rolesData } = useRolesList({ status: "ACTIVE" });
   const toggleStatusMutation = useToggleUserStatus();
@@ -107,19 +125,21 @@ export const UserAccountsPage: React.FC = () => {
           >
             Refresh
           </Button>
-          <Button
-            variant="contained"
-            startIcon={<PersonAddOutlinedIcon />}
-            onClick={handleOpenCreate}
-            sx={{
-              borderRadius: radiusTokens.sm,
-              bgcolor: colorTokens.primary.main,
-              "&:hover": { bgcolor: colorTokens.primary.dark },
-              fontWeight: 700,
-            }}
-          >
-            Create User
-          </Button>
+          {canCreateUser && (
+            <Button
+              variant="contained"
+              startIcon={<PersonAddOutlinedIcon />}
+              onClick={handleOpenCreate}
+              sx={{
+                borderRadius: radiusTokens.sm,
+                bgcolor: colorTokens.primary.main,
+                "&:hover": { bgcolor: colorTokens.primary.dark },
+                fontWeight: 700,
+              }}
+            >
+              Create User
+            </Button>
+          )}
         </Box>
       </Box>
 
@@ -236,9 +256,11 @@ export const UserAccountsPage: React.FC = () => {
                 ? "No users matched your search criteria. Try clearing the filters."
                 : "No enterprise user accounts have been provisioned yet."}
             </Typography>
-            <Button variant="contained" startIcon={<PersonAddOutlinedIcon />} onClick={handleOpenCreate} sx={{ bgcolor: colorTokens.primary.main }}>
-              Create First User
-            </Button>
+            {canCreateUser && (
+              <Button variant="contained" startIcon={<PersonAddOutlinedIcon />} onClick={handleOpenCreate} sx={{ bgcolor: colorTokens.primary.main }}>
+                Create First User
+              </Button>
+            )}
           </Box>
         ) : (
           <>

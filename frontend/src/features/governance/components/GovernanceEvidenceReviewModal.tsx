@@ -52,8 +52,8 @@ export const GovernanceEvidenceReviewModal: React.FC<GovernanceEvidenceReviewMod
   const handleDownload = async () => {
     try {
       await governanceService.downloadEvidence(evidence.id, evidence.file_name);
-    } catch {
-      setErrorMsg("Failed to download evidence file.");
+    } catch (err: any) {
+      setErrorMsg(err?.message || "Failed to download evidence file.");
     }
   };
 

@@ -33,7 +33,7 @@ export const EditUserPage: React.FC = () => {
 
   // Queries
   const { data: userDetail, isLoading: loadingUser, error: userError } = useUserDetail(userId || undefined);
-  const { data: rolesData, isLoading: loadingRoles } = useRolesList({ status: "ACTIVE" });
+  const { data: rolesData, isLoading: loadingRoles } = useRolesList({ status: "ACTIVE", assignable: true });
   const updateUserMutation = useUpdateUser();
 
   // Form Fields - Basic Information

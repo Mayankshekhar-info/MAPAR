@@ -148,6 +148,10 @@ REST_FRAMEWORK = {
 }
 
 CORS_ALLOW_CREDENTIALS = True
+CORS_EXPOSE_HEADERS = [
+    "Content-Disposition",
+    "Content-Length",
+]
 CORS_ALLOWED_ORIGINS = [
     "https://pagms.pratap.tech",
     "http://pagms.pratap.tech",

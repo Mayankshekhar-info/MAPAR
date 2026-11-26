@@ -14,32 +14,47 @@ export function isItemAuthorized(
   user: AuthUser | null,
   requiredPermission?: string,
   moduleCode?: string,
-  allowedRoles?: UserRole[]
+  allowedRoles?: UserRole[],
+  requiredAnyPermission?: string[],
+  anyModuleCode?: string[]
 ): boolean {
   if (!user) return false;
   if (user.is_superuser || user.role === "SUPER_ADMIN") return true;
 
-  // 1. Strict Module Code Check: If user has accessible_modules defined and item specifies a moduleCode
-  if (moduleCode && user.accessible_modules) {
-    if (!user.accessible_modules.includes(moduleCode)) {
+  // 1. Strict Module Code Check: If user has accessible_modules defined and item specifies module(s)
+  const targetModules = anyModuleCode && anyModuleCode.length > 0 ? anyModuleCode : moduleCode ? [moduleCode] : [];
+  if (targetModules.length > 0 && user.accessible_modules) {
+    if (!targetModules.some((m) => user.accessible_modules?.includes(m))) {
       return false;
     }
   }
 
   // 2. Dynamic permission check
-  if (requiredPermission && user.permissions && user.permissions.length > 0) {
-    if (user.permissions.includes(requiredPermission) || user.permissions.includes("*.*")) {
+  const targetPerms =
+    requiredAnyPermission && requiredAnyPermission.length > 0
+      ? requiredAnyPermission
+      : requiredPermission
+      ? [requiredPermission]
+      : [];
+
+  if (targetPerms.length > 0 && user.permissions && user.permissions.length > 0) {
+    if (targetPerms.some((p) => user.permissions?.includes(p)) || user.permissions.includes("*.*")) {
       return true;
     }
   }
 
   // 3. If module was granted in accessible_modules and no requiredPermission was specified, grant
-  if (moduleCode && user.accessible_modules && user.accessible_modules.includes(moduleCode) && !requiredPermission) {
+  if (
+    targetModules.length > 0 &&
+    user.accessible_modules &&
+    targetModules.some((m) => user.accessible_modules?.includes(m)) &&
+    targetPerms.length === 0
+  ) {
     return true;
   }
 
   // 4. If user permissions are loaded and this item requires a permission that is NOT granted, deny
-  if (user.permissions && user.permissions.length > 0 && requiredPermission) {
+  if (user.permissions && user.permissions.length > 0 && targetPerms.length > 0) {
     return false;
   }
 
@@ -56,21 +71,46 @@ export function resolveNavigation(user: AuthUser | null): NavigationGroup[] {
 
   for (const group of MAPAR_NAVIGATION_CONFIG) {
     // Check group level authorization
-    if (!isItemAuthorized(user, group.requiredPermission, group.moduleCode, group.allowedRoles)) {
+    if (
+      !isItemAuthorized(
+        user,
+        group.requiredPermission,
+        group.moduleCode,
+        group.allowedRoles,
+        group.requiredAnyPermission,
+        group.anyModuleCode
+      )
+    ) {
       continue;
     }
 
     const items: NavigationItem[] = [];
 
     for (const item of group.items) {
-      if (!isItemAuthorized(user, item.requiredPermission, item.moduleCode, item.allowedRoles)) {
+      if (
+        !isItemAuthorized(
+          user,
+          item.requiredPermission,
+          item.moduleCode,
+          item.allowedRoles,
+          item.requiredAnyPermission,
+          item.anyModuleCode
+        )
+      ) {
         continue;
       }
 
       let filteredChildren: NavigationItem[] | undefined = undefined;
       if (item.children) {
         filteredChildren = item.children.filter((child) =>
-          isItemAuthorized(user, child.requiredPermission, child.moduleCode, child.allowedRoles)
+          isItemAuthorized(
+            user,
+            child.requiredPermission,
+            child.moduleCode,
+            child.allowedRoles,
+            child.requiredAnyPermission,
+            child.anyModuleCode
+          )
         );
       }
 
@@ -204,7 +244,10 @@ export function resolveSafeLandingRoute(targetPath: string, user: AuthUser | nul
   // Find user's first allowed primary navigation item
   const firstAllowedItem = MAPAR_NAVIGATION_CONFIG
     .flatMap((g) => g.items)
-    .find((item) => item.moduleCode && user.accessible_modules?.includes(item.moduleCode));
+    .find((item) => {
+      const mods = item.anyModuleCode && item.anyModuleCode.length > 0 ? item.anyModuleCode : item.moduleCode ? [item.moduleCode] : [];
+      return mods.some((m) => user.accessible_modules?.includes(m));
+    });
 
   const fallbackPath = firstAllowedItem ? firstAllowedItem.path : "/";
 
@@ -234,8 +277,15 @@ export function resolveSafeLandingRoute(targetPath: string, user: AuthUser | nul
     "/users": "admin",
     "/admin": "admin",
   };
-  const requiredModule = matchedItem?.moduleCode || KNOWN_ROUTE_MODULES[targetPath];
-  if (requiredModule && !user.accessible_modules.includes(requiredModule)) {
+  const allowedModulesForItem =
+    matchedItem?.anyModuleCode && matchedItem.anyModuleCode.length > 0
+      ? matchedItem.anyModuleCode
+      : matchedItem?.moduleCode
+      ? [matchedItem.moduleCode]
+      : KNOWN_ROUTE_MODULES[targetPath]
+      ? [KNOWN_ROUTE_MODULES[targetPath]]
+      : [];
+  if (allowedModulesForItem.length > 0 && !allowedModulesForItem.some((m) => user.accessible_modules?.includes(m))) {
     return fallbackPath;
   }
 

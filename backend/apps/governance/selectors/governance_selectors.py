@@ -1234,11 +1234,18 @@ def get_scoped_evidence_list(user: User, search: Optional[str] = None, status: O
     Allows owners to see their own evidence, and reviewers/validators/managers to inspect circle evidence.
     """
     scoped_actions = apply_governance_scope(GovernanceActionPoint.objects.all(), user)
-    qs = GovernanceEvidence.objects.filter(
-        Q(action_point__in=scoped_actions) | Q(submitted_by=user)
-    ).select_related(
-        "action_point", "action_point__circle", "submitted_by", "reviewed_by"
-    ).order_by("-submitted_at")
+    qs = (
+        GovernanceEvidence.objects.filter(
+            Q(action_point__in=scoped_actions)
+            | Q(submitted_by=user)
+            | Q(action_point__task_reviews__assigned_reviewer=user)
+        )
+        .distinct()
+        .select_related(
+            "action_point", "action_point__circle", "submitted_by", "reviewed_by"
+        )
+        .order_by("-submitted_at")
+    )
 
     if status and status != "ALL":
         qs = qs.filter(status=status)

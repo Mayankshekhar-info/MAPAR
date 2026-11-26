@@ -81,8 +81,8 @@ export const MyEvidenceTable: React.FC<MyEvidenceTableProps> = ({
   const handleDownload = async (item: GovernanceEvidenceItem) => {
     try {
       await governanceService.downloadEvidence(item.id, item.file_name);
-    } catch {
-      alert("Failed to download file.");
+    } catch (err: any) {
+      alert(err?.message || "Failed to download file.");
     }
   };
 

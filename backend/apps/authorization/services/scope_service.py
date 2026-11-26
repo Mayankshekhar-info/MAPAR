@@ -26,12 +26,17 @@ class ScopeService:
     def _validate_admin_scope_authorization(cls, admin_user, scope_data: Dict[str, Any]):
         """
         Ensures admin_user cannot grant scopes outside of their own downward organizational boundary.
+        Validates the effective anchor node strictly against authorized descendants (never ancestor breadcrumbs).
         """
         if not admin_user:
             return
         admin_scope = AuthorizationService.get_user_hierarchy_scope(admin_user)
         if admin_scope.is_unrestricted:
             return
+
+        scope_type = str(scope_data.get("scope_type") or "").upper()
+        if scope_type in ("GLOBAL", "CORPORATE"):
+            raise ValidationError({"scope_type": "You are not authorized to assign Global or Corporate scopes."})
 
         mc_id = scope_data.get("main_company_id")
         sc_id = scope_data.get("sub_company_id")
@@ -41,6 +46,32 @@ class ScopeService:
         dept_id = scope_data.get("department_id")
         team_id = scope_data.get("sub_department_id") or scope_data.get("team_id")
 
+        # Validate the effective anchor node strictly against descendant sets (not ancestor breadcrumbs)
+        if team_id:
+            if not admin_scope.is_team_allowed(team_id):
+                raise ValidationError({"team_id": "Selected Team is outside your authorized organizational scope."})
+        elif dept_id:
+            if not admin_scope.is_department_allowed(dept_id):
+                raise ValidationError({"department_id": "Selected Department is outside your authorized organizational scope."})
+        elif domain_id:
+            if not admin_scope.is_domain_allowed(domain_id):
+                raise ValidationError({"domain_id": "Selected Domain is outside your authorized organizational scope."})
+        elif circle_id:
+            if not admin_scope.is_circle_allowed(circle_id):
+                raise ValidationError({"circle_id": "Selected Circle is outside your authorized organizational scope."})
+        elif prj_id:
+            if prj_id not in (admin_scope.project_ids or set()):
+                raise ValidationError({"project_id": "Selected Project is outside your authorized organizational scope."})
+        elif sc_id:
+            if sc_id not in (admin_scope.sub_company_ids or set()):
+                raise ValidationError({"sub_company_id": "Selected Sub Company is outside your authorized organizational scope."})
+        elif mc_id:
+            if mc_id not in (admin_scope.main_company_ids or set()):
+                raise ValidationError({"main_company_id": "Selected Main Company is outside your authorized organizational scope."})
+        else:
+            raise ValidationError({"detail": "An organization scope node within your authorized branch is required."})
+
+        # Also validate parent/sibling breadcrumbs if supplied alongside the anchor
         if mc_id and not admin_scope.is_main_company_allowed(mc_id):
             raise ValidationError({"main_company_id": "Selected Main Company is outside your authorized organizational scope."})
         if sc_id and not admin_scope.is_sub_company_allowed(sc_id):
@@ -53,8 +84,6 @@ class ScopeService:
             raise ValidationError({"domain_id": "Selected Domain is outside your authorized organizational scope."})
         if dept_id and not admin_scope.is_department_allowed(dept_id):
             raise ValidationError({"department_id": "Selected Department is outside your authorized organizational scope."})
-        if team_id and not admin_scope.is_team_allowed(team_id):
-            raise ValidationError({"team_id": "Selected Team is outside your authorized organizational scope."})
 
     @classmethod
     @transaction.atomic
@@ -177,6 +206,11 @@ class ScopeService:
         except UserAccessScope.DoesNotExist:
             raise ValidationError({"detail": "Access scope not found."})
 
+        if admin_user:
+            admin_scope = AuthorizationService.get_user_hierarchy_scope(admin_user)
+            if not admin_scope.is_unrestricted and not admin_scope.is_user_allowed(scope.user_id):
+                raise ValidationError({"detail": "Permission denied: target user is outside your authorized scope."})
+
         cls._validate_admin_scope_authorization(admin_user, data)
 
         if "main_company_id" in data:
@@ -261,6 +295,20 @@ class ScopeService:
         except User.DoesNotExist:
             raise ValidationError({"user_id": "User not found."})
 
+        if admin_user:
+            admin_scope = AuthorizationService.get_user_hierarchy_scope(admin_user)
+            if not admin_scope.is_unrestricted:
+                if scope_type in ("GLOBAL", "CORPORATE"):
+                    raise ValidationError({"scope_type": "You are not authorized to assign Global or Corporate scopes."})
+                for cid in circle_ids:
+                    if not admin_scope.is_circle_allowed(cid):
+                        raise ValidationError({"circle_ids": "One or more selected Circles are outside your authorized scope."})
+                for did in domain_ids:
+                    if not admin_scope.is_domain_allowed(did):
+                        raise ValidationError({"domain_ids": "One or more selected Domains are outside your authorized scope."})
+                if not circle_ids and not domain_ids:
+                    raise ValidationError({"detail": "Select at least one node within your authorized scope."})
+
         circle_first = circle_ids[0] if circle_ids else None
         domain_first = domain_ids[0] if domain_ids else None
 
@@ -304,6 +352,11 @@ class ScopeService:
         except UserAccessScope.DoesNotExist:
             raise ValidationError({"detail": "Access scope not found."})
 
+        if admin_user:
+            admin_scope = AuthorizationService.get_user_hierarchy_scope(admin_user)
+            if not admin_scope.is_unrestricted and not admin_scope.is_user_allowed(scope.user_id):
+                raise ValidationError({"detail": "Permission denied: target user is outside your authorized scope."})
+
         username = scope.user.username
         scope_repr = f"Access Scope #{scope.id} for {username} ({scope.hierarchy_breadcrumb})"
 
@@ -335,19 +388,32 @@ class ScopeService:
             s_data_copy["user_id"] = user.id
             scope_id = s_data_copy.get("id")
 
-            if scope_id:
-                try:
-                    cls.update_user_scope(scope_id, s_data_copy, admin_user)
-                except ValidationError:
-                    # If not found or changed, recreate
-                    cls.create_user_scope(s_data_copy, admin_user)
+            if scope_id and UserAccessScope.objects.filter(id=scope_id, user=user).exists():
+                cls.update_user_scope(scope_id, s_data_copy, admin_user)
             else:
+                s_data_copy.pop("id", None)
                 cls.create_user_scope(s_data_copy, admin_user)
 
-        # Synchronize user primary circle & team with configured scopes
+        # Synchronize user primary circle & team with configured scopes (inferring circle from deeper nodes if omitted)
         first_circle_id = next((s.get("circle_id") for s in scopes_data if s.get("circle_id")), None)
         first_team_id = next((s.get("team_id") or s.get("sub_department_id") for s in scopes_data if (s.get("team_id") or s.get("sub_department_id"))), None)
+        if not first_circle_id and first_team_id:
+            sd = SubDepartment.objects.select_related("department__domain").filter(id=first_team_id).first()
+            if sd and sd.department and sd.department.domain:
+                first_circle_id = sd.department.domain.circle_id
+        if not first_circle_id:
+            first_dept_id = next((s.get("department_id") for s in scopes_data if s.get("department_id")), None)
+            if first_dept_id:
+                dept_obj = Department.objects.select_related("domain").filter(id=first_dept_id).first()
+                if dept_obj and dept_obj.domain:
+                    first_circle_id = dept_obj.domain.circle_id
+        if not first_circle_id:
+            first_dom_id = next((s.get("domain_id") for s in scopes_data if s.get("domain_id")), None)
+            if first_dom_id:
+                dom_obj = Domain.objects.filter(id=first_dom_id).first()
+                if dom_obj:
+                    first_circle_id = dom_obj.circle_id
+
         user.circle_id = first_circle_id
-        if first_team_id:
-            user.sub_department_id = first_team_id
+        user.sub_department_id = first_team_id
         user.save(update_fields=["circle", "sub_department"])

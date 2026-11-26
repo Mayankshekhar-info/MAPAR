@@ -315,13 +315,27 @@ class GovernanceActionBulkUpdateSerializer(serializers.Serializer):
 class GovernanceWeeklyBulkSubmitSerializer(serializers.Serializer):
     task_ids = serializers.ListField(child=serializers.IntegerField(), allow_empty=False)
     reporting_week = serializers.CharField(max_length=30)
-    work_completed = serializers.CharField()
+    work_completed = serializers.CharField(required=False, allow_blank=True, default="", trim_whitespace=False)
     progress_percent = serializers.IntegerField(default=0, min_value=0, max_value=100)
     achievements = serializers.CharField(required=False, allow_blank=True, default="")
     blockers = serializers.CharField(required=False, allow_blank=True, default="")
     next_week_plan = serializers.CharField(required=False, allow_blank=True, default="")
     status = serializers.ChoiceField(choices=GovernanceActionPoint.Status.choices, required=False, default=GovernanceActionPoint.Status.WIP)
     allow_revision = serializers.BooleanField(required=False, default=False)
+
+    def validate(self, attrs):
+        work_completed = str(attrs.get("work_completed") or "").strip()
+        if not work_completed:
+            has_explicit_status = "status" in self.initial_data and bool(str(self.initial_data.get("status") or "").strip())
+            raise serializers.ValidationError({
+                "work_completed": (
+                    "Please enter Action taken / progress achieved before changing the task status."
+                    if has_explicit_status
+                    else "Work completed description is required."
+                )
+            })
+        attrs["work_completed"] = work_completed
+        return attrs
 
 
 class GovernanceEvidenceBulkReviewSerializer(serializers.Serializer):

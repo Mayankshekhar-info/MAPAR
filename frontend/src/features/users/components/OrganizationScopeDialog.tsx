@@ -191,7 +191,13 @@ export const OrganizationScopeDialog: React.FC<OrganizationScopeDialogProps> = (
               organizationService.getOptions("CIRCLE", null, { companyId: mcos[0].id }),
             ]);
             setSubCompanies(scs);
-            setCircles(circs);
+            const mergedCircles = [...circs];
+            allCircles.forEach((c) => {
+              if (!mergedCircles.some((m) => m.id === c.id)) {
+                mergedCircles.push(c);
+              }
+            });
+            setCircles(mergedCircles);
           } else {
             setMainCompanyId("");
             setSubCompanies([]);

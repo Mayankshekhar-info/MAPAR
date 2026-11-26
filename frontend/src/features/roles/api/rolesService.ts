@@ -10,6 +10,7 @@ import {
 export interface RolesFilterParams {
   search?: string;
   status?: string;
+  assignable?: boolean;
 }
 
 export const rolesService = {
@@ -17,6 +18,7 @@ export const rolesService = {
     const q = new URLSearchParams();
     if (params.search) q.set("search", params.search);
     if (params.status) q.set("status", params.status);
+    if (params.assignable) q.set("assignable", "true");
 
     const res = await api.get<{ success: boolean; roles: RoleListItem[] }>(
       `/authorization/roles/?${q.toString()}`

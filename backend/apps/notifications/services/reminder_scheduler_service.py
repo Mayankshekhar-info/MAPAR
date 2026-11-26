@@ -4,9 +4,11 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 from zoneinfo import ZoneInfo
 
 from django.db import IntegrityError, transaction
+from django.db.models import OuterRef, Q, Subquery, Value
+from django.db.models.functions import Coalesce
 from django.utils import timezone
 from apps.identity.models import User
-from apps.governance.models import GovernanceActionPoint
+from apps.governance.models import GovernanceActionPoint, GovernanceEvidence
 from apps.notifications.models import (
     EmailConfiguration,
     EmailDeliveryRecord,
@@ -234,6 +236,7 @@ class ReminderSchedulerService:
                 force=force,
                 dry_run=dry_run,
                 trigger_source=trigger_source,
+                reference_dt=current_dt,
             )
             processed.append({
                 "slot": slot_label,
@@ -247,14 +250,51 @@ class ReminderSchedulerService:
         }
 
     @classmethod
+    def exclude_pending_document_review(cls, queryset):
+        """
+        Excludes tasks whose documents or evidence are currently Pending Review.
+        Evaluates both the task's evidence_status and its latest GovernanceEvidence
+        submission status, using Coalesce so tasks without evidence records remain eligible.
+        """
+        latest_evidence_status_sq = Subquery(
+            GovernanceEvidence.objects.filter(action_point_id=OuterRef("pk"))
+            .order_by("-version", "-submitted_at", "-id")
+            .values("status")[:1]
+        )
+        return queryset.annotate(
+            _latest_evidence_status=Coalesce(latest_evidence_status_sq, Value(""))
+        ).exclude(
+            Q(evidence_status=GovernanceActionPoint.EvidenceStatus.PENDING_REVIEW)
+            | Q(_latest_evidence_status=GovernanceEvidence.Status.PENDING_REVIEW)
+        )
+
+    @classmethod
+    def is_task_pending_document_review(cls, task: Optional[GovernanceActionPoint]) -> bool:
+        """
+        Returns True if the task currently has a document/evidence review pending.
+        Checks both GovernanceActionPoint.evidence_status and the latest GovernanceEvidence record.
+        """
+        if not task:
+            return False
+        if task.evidence_status == GovernanceActionPoint.EvidenceStatus.PENDING_REVIEW:
+            return True
+        latest_evidence_status = (
+            task.evidence_items.order_by("-version", "-submitted_at", "-id")
+            .values_list("status", flat=True)
+            .first()
+        )
+        return latest_evidence_status == GovernanceEvidence.Status.PENDING_REVIEW
+
+    @classmethod
     def get_eligible_unclosed_tasks(cls) -> List[GovernanceActionPoint]:
         """
-        Retrieves all currently active tasks eligible for reminders:
+        Retrieves all currently active tasks eligible for automated reminders:
         - Must not be Closed (Status != CLOSED)
+        - Must not have documents/evidence currently Pending Review
         - Must have a linked registered, active, eligible user account owner with an active email address
         Note: 100% progress or evidence upload alone is NOT considered closed.
         """
-        tasks = (
+        base_qs = (
             GovernanceActionPoint.objects.exclude(status=GovernanceActionPoint.Status.CLOSED)
             .filter(
                 owner__isnull=False,
@@ -262,6 +302,9 @@ class ReminderSchedulerService:
                 owner__status__in=[User.Status.ACTIVE, User.Status.INVITED],
             )
             .exclude(owner__email="")
+        )
+        tasks = (
+            cls.exclude_pending_document_review(base_qs)
             .select_related("owner", "circle", "department", "assigned_by", "created_by")
             .prefetch_related("weekly_updates")
             .order_by("current_target_date", "id")
@@ -276,13 +319,14 @@ class ReminderSchedulerService:
         dry_run: bool = False,
         trigger_source: str = "manual",
         execution_record: Optional[ScheduledSlotExecution] = None,
+        reference_dt: Optional[datetime] = None,
     ) -> Dict[str, Any]:
         """
         Primary execution entry point for the reminder scheduler.
         Groups unclosed eligible tasks by assigned owner so users receive consolidated notifications.
         Enforces atomic slot locking and idempotency across multi-process workers.
         """
-        current_ist = cls.get_current_ist_time()
+        current_ist = reference_dt or cls.get_current_ist_time()
         active_slot = target_slot or cls.resolve_matching_slot(current_ist)
 
         if not force:
@@ -380,6 +424,14 @@ class ReminderSchedulerService:
 
             if fresh_task.status == GovernanceActionPoint.Status.CLOSED:
                 logger.info("Task %s is closed. Skipping reminder.", fresh_task.action_id)
+                skipped_count += 1
+                continue
+
+            if cls.is_task_pending_document_review(fresh_task):
+                logger.info(
+                    "Task %s is pending document/evidence review. Skipping automated reminder.",
+                    fresh_task.action_id,
+                )
                 skipped_count += 1
                 continue
 

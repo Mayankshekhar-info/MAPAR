@@ -352,16 +352,29 @@ class GovernanceEvidenceDownloadView(APIView):
     """
     permission_classes = [IsAuthenticated]
 
+    _MIME_TYPE_FALLBACKS = {
+        ".pdf": "application/pdf",
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        ".xls": "application/vnd.ms-excel",
+        ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        ".doc": "application/msword",
+        ".csv": "text/csv",
+        ".txt": "text/plain",
+        ".zip": "application/zip",
+    }
+
     def get(self, request, pk):
         evidence = GovernanceEvidence.objects.select_related("action_point", "action_point__circle").filter(id=pk).first()
-        if not evidence or not evidence.file or not evidence.file.name:
-            raise Http404("Evidence record or file reference not found.")
+        if not evidence:
+            return Response(
+                {"success": False, "errors": "Evidence record not found."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
 
-        # Centralized storage verification: ensure file physically exists in storage provider
-        if not evidence.file.storage.exists(evidence.file.name):
-            raise Http404(f"Evidence file '{evidence.file_name}' could not be located in centralized storage.")
-
-        # Scoped authorization check:
+        # Enforce scoped authorization BEFORE storage existence checks
         user = request.user
         is_super = (
             user.is_superuser
@@ -374,28 +387,89 @@ class GovernanceEvidenceDownloadView(APIView):
             action.owner_id == user.id
             or action.created_by_id == user.id
             or action.assigned_by_id == user.id
+            or action.assigned_reviewer_id == user.id
+            or action.task_reviews.filter(assigned_reviewer_id=user.id).exists()
         )
+        can_review = GovernanceEvidenceService.can_review_evidence(action, user)
         qs = apply_governance_scope(GovernanceActionPoint.objects.all(), user)
         in_scope = qs.filter(id=action.id).exists()
 
-        if not (is_super or is_uploader or is_task_actor or in_scope):
+        if not (is_super or is_uploader or is_task_actor or can_review or in_scope):
             raise PermissionDenied("You do not have permission to access or download this evidence file.")
 
+        raw_storage_name = evidence.file.name if evidence.file else ""
+        if not raw_storage_name:
+            return Response(
+                {"success": False, "errors": "Evidence file reference is missing."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        storage = evidence.file.storage
+        storage_name = raw_storage_name
+        if not storage.exists(storage_name):
+            normalized_name = raw_storage_name.replace("\\", "/")
+            if normalized_name != storage_name and storage.exists(normalized_name):
+                storage_name = normalized_name
+            else:
+                display_name = os.path.basename((evidence.file_name or raw_storage_name).replace("\\", "/"))
+                return Response(
+                    {
+                        "success": False,
+                        "errors": f"Evidence file '{display_name}' could not be located in centralized storage.",
+                    },
+                    status=status.HTTP_404_NOT_FOUND,
+                )
+
+        file_handle = None
         try:
-            file_handle = evidence.file.open("rb")
-            content_type, _ = mimetypes.guess_type(evidence.file_name)
-            if not content_type:
-                content_type = evidence.file_type or "application/octet-stream"
+            file_handle = storage.open(storage_name, "rb")
+            raw_name = (evidence.file_name or raw_storage_name).replace("\\", "/")
+            safe_name = os.path.basename(raw_name).replace('"', "").replace("\r", "").replace("\n", "")
+            if not safe_name:
+                safe_name = f"evidence_{evidence.id}"
+
+            ext = os.path.splitext(safe_name)[1].lower()
+            guessed_type, _ = mimetypes.guess_type(safe_name)
+            content_type = (
+                guessed_type
+                or self._MIME_TYPE_FALLBACKS.get(ext)
+                or (evidence.file_type or "").strip()
+                or "application/octet-stream"
+            )
 
             is_inline = request.query_params.get("inline") in ["1", "true", "True"]
-            disposition = "inline" if is_inline else "attachment"
-            safe_name = os.path.basename(evidence.file_name)
+            response = FileResponse(
+                file_handle,
+                as_attachment=not is_inline,
+                filename=safe_name,
+                content_type=content_type,
+            )
 
-            response = FileResponse(file_handle, content_type=content_type)
-            response["Content-Disposition"] = f'{disposition}; filename="{safe_name}"'
+            file_size = None
+            try:
+                file_size = storage.size(storage_name)
+            except Exception:
+                if hasattr(file_handle, "fileno"):
+                    try:
+                        file_size = os.fstat(file_handle.fileno()).st_size
+                    except OSError:
+                        file_size = evidence.file_size or None
+            if file_size is not None and file_size >= 0:
+                response["Content-Length"] = str(file_size)
+
+            response["Cache-Control"] = "no-store, private"
+            response["X-Content-Type-Options"] = "nosniff"
             return response
         except Exception as e:
-            raise Http404(f"Error streaming evidence file from centralized storage: {str(e)}")
+            if file_handle is not None:
+                try:
+                    file_handle.close()
+                except Exception:
+                    pass
+            return Response(
+                {"success": False, "errors": f"Error streaming evidence file from centralized storage: {str(e)}"},
+                status=status.HTTP_404_NOT_FOUND,
+            )
 
     def delete(self, request, pk):
         evidence = GovernanceEvidence.objects.select_related("action_point").filter(id=pk).first()

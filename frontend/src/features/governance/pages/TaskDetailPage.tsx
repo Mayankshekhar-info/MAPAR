@@ -217,8 +217,8 @@ export const TaskDetailPage: React.FC = () => {
   const handleDownloadEvidence = async (ev: GovernanceEvidenceItem) => {
     try {
       await governanceService.downloadEvidence(ev.id, ev.file_name);
-    } catch {
-      setNotification({ message: "Failed to download file.", severity: "error" });
+    } catch (err: any) {
+      setNotification({ message: err?.message || "Failed to download file.", severity: "error" });
     }
   };
 

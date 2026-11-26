@@ -215,6 +215,21 @@ class HierarchyScopeEvaluator:
             user_ids.update(User.objects.filter(
                 Q(sub_department_id__in=team_ids)
                 | Q(circle_id__in=circle_ids)
+                | Q(access_scopes__main_company_id=anchor_id)
+                | Q(access_scopes__sub_company_id__in=sub_company_ids)
+                | Q(access_scopes__project_id__in=project_ids)
+                | Q(access_scopes__circle_id__in=circle_ids)
+                | Q(access_scopes__assigned_circles__circle_id__in=circle_ids)
+                | (
+                    Q(access_scopes__domain_id__in=domain_ids)
+                    & (Q(access_scopes__circle_id__isnull=True) | Q(access_scopes__circle_id__in=circle_ids))
+                )
+                | (
+                    Q(access_scopes__assigned_domains__domain_id__in=domain_ids)
+                    & (Q(access_scopes__circle_id__isnull=True) | Q(access_scopes__circle_id__in=circle_ids))
+                )
+                | Q(access_scopes__department_id__in=department_ids)
+                | Q(access_scopes__sub_department_id__in=team_ids)
             ).values_list("id", flat=True))
 
         elif anchor_level == "SUB_COMPANY":
@@ -223,15 +238,33 @@ class HierarchyScopeEvaluator:
                 ancestor_main.add(sc.main_company_id)
             sub_company_ids.add(anchor_id)
             project_ids.update(Project.objects.filter(sub_company_id=anchor_id).values_list("id", flat=True))
-            circle_ids.update(Circle.objects.filter(project__sub_company_id=anchor_id).values_list("id", flat=True))
+            circle_ids.update(Circle.objects.filter(
+                Q(project__sub_company_id=anchor_id) | Q(sub_company_id=anchor_id)
+            ).values_list("id", flat=True))
             domain_ids.update(Domain.objects.filter(
-                Q(circle__project__sub_company_id=anchor_id) | Q(circle_id__isnull=True)
+                Q(circle__project__sub_company_id=anchor_id)
+                | Q(circle__sub_company_id=anchor_id)
+                | Q(circle_id__isnull=True)
             ).values_list("id", flat=True))
             department_ids.update(Department.objects.filter(domain_id__in=domain_ids).values_list("id", flat=True))
             team_ids.update(SubDepartment.objects.filter(department_id__in=department_ids).values_list("id", flat=True))
             user_ids.update(User.objects.filter(
                 Q(sub_department_id__in=team_ids)
                 | Q(circle_id__in=circle_ids)
+                | Q(access_scopes__sub_company_id=anchor_id, access_scopes__project_id__isnull=True, access_scopes__circle_id__isnull=True)
+                | Q(access_scopes__project_id__in=project_ids)
+                | Q(access_scopes__circle_id__in=circle_ids)
+                | Q(access_scopes__assigned_circles__circle_id__in=circle_ids)
+                | (
+                    Q(access_scopes__domain_id__in=domain_ids)
+                    & (Q(access_scopes__circle_id__isnull=True) | Q(access_scopes__circle_id__in=circle_ids))
+                )
+                | (
+                    Q(access_scopes__assigned_domains__domain_id__in=domain_ids)
+                    & (Q(access_scopes__circle_id__isnull=True) | Q(access_scopes__circle_id__in=circle_ids))
+                )
+                | Q(access_scopes__department_id__in=department_ids)
+                | Q(access_scopes__sub_department_id__in=team_ids)
             ).values_list("id", flat=True))
 
         elif anchor_level == "PROJECT":
@@ -250,6 +283,19 @@ class HierarchyScopeEvaluator:
             user_ids.update(User.objects.filter(
                 Q(sub_department_id__in=team_ids)
                 | Q(circle_id__in=circle_ids)
+                | Q(access_scopes__project_id=anchor_id, access_scopes__circle_id__isnull=True)
+                | Q(access_scopes__circle_id__in=circle_ids)
+                | Q(access_scopes__assigned_circles__circle_id__in=circle_ids)
+                | (
+                    Q(access_scopes__domain_id__in=domain_ids)
+                    & (Q(access_scopes__circle_id__isnull=True) | Q(access_scopes__circle_id__in=circle_ids))
+                )
+                | (
+                    Q(access_scopes__assigned_domains__domain_id__in=domain_ids)
+                    & (Q(access_scopes__circle_id__isnull=True) | Q(access_scopes__circle_id__in=circle_ids))
+                )
+                | Q(access_scopes__department_id__in=department_ids)
+                | Q(access_scopes__sub_department_id__in=team_ids)
             ).values_list("id", flat=True))
 
         elif anchor_level == "CIRCLE":
@@ -273,6 +319,24 @@ class HierarchyScopeEvaluator:
             user_ids.update(User.objects.filter(
                 Q(sub_department_id__in=team_ids)
                 | Q(circle_id=anchor_id)
+                | Q(access_scopes__circle_id=anchor_id)
+                | Q(access_scopes__assigned_circles__circle_id=anchor_id)
+                | (
+                    Q(access_scopes__domain_id__in=domain_ids)
+                    & (Q(access_scopes__circle_id__isnull=True) | Q(access_scopes__circle_id=anchor_id))
+                )
+                | (
+                    Q(access_scopes__assigned_domains__domain_id__in=domain_ids)
+                    & (Q(access_scopes__circle_id__isnull=True) | Q(access_scopes__circle_id=anchor_id))
+                )
+                | (
+                    Q(access_scopes__department_id__in=department_ids)
+                    & (Q(access_scopes__circle_id__isnull=True) | Q(access_scopes__circle_id=anchor_id))
+                )
+                | (
+                    Q(access_scopes__sub_department_id__in=team_ids)
+                    & (Q(access_scopes__circle_id__isnull=True) | Q(access_scopes__circle_id=anchor_id))
+                )
             ).values_list("id", flat=True))
 
         elif anchor_level == "DOMAIN":
@@ -293,7 +357,11 @@ class HierarchyScopeEvaluator:
             department_ids.update(Department.objects.filter(domain_id=anchor_id).values_list("id", flat=True))
             team_ids.update(SubDepartment.objects.filter(department__domain_id=anchor_id).values_list("id", flat=True))
             user_ids.update(User.objects.filter(
-                sub_department__department__domain_id=anchor_id
+                Q(sub_department__department__domain_id=anchor_id)
+                | Q(access_scopes__domain_id=anchor_id)
+                | Q(access_scopes__assigned_domains__domain_id=anchor_id)
+                | Q(access_scopes__department_id__in=department_ids)
+                | Q(access_scopes__sub_department_id__in=team_ids)
             ).values_list("id", flat=True))
 
         elif anchor_level == "DEPARTMENT":
@@ -316,7 +384,9 @@ class HierarchyScopeEvaluator:
             department_ids.add(anchor_id)
             team_ids.update(SubDepartment.objects.filter(department_id=anchor_id).values_list("id", flat=True))
             user_ids.update(User.objects.filter(
-                sub_department__department_id=anchor_id
+                Q(sub_department__department_id=anchor_id)
+                | Q(access_scopes__department_id=anchor_id)
+                | Q(access_scopes__sub_department_id__in=team_ids)
             ).values_list("id", flat=True))
 
         elif anchor_level in ("TEAM", "SUB_DEPARTMENT"):
@@ -341,7 +411,10 @@ class HierarchyScopeEvaluator:
                         elif cir.main_company_id is not None:
                             ancestor_main.add(cir.main_company_id)
             team_ids.add(anchor_id)
-            user_ids.update(User.objects.filter(sub_department_id=anchor_id).values_list("id", flat=True))
+            user_ids.update(User.objects.filter(
+                Q(sub_department_id=anchor_id)
+                | Q(access_scopes__sub_department_id=anchor_id)
+            ).values_list("id", flat=True))
 
         return {
             "main_companies": main_company_ids,

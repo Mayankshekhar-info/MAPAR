@@ -82,14 +82,17 @@ class AuthorizationService:
             return True
 
         # Check module permission dimension (NO_ACCESS / READ / WRITE)
+        effective_action = action
         if "." in permission:
-            mod_code = permission.split(".", 1)[0]
+            mod_code, perm_act = permission.split(".", 1)
+            if effective_action == "view" and perm_act in ("create", "edit", "update", "delete", "manage"):
+                effective_action = perm_act
             from apps.authorization.models import UserModulePermission
             ump = UserModulePermission.objects.filter(user=user, module__code=mod_code).first()
             if ump:
                 if ump.access_level == UserModulePermission.AccessLevel.NO_ACCESS:
                     return False
-                if ump.access_level == UserModulePermission.AccessLevel.READ and action in ("create", "edit", "update", "delete", "manage"):
+                if ump.access_level == UserModulePermission.AccessLevel.READ and effective_action in ("create", "edit", "update", "delete", "manage"):
                     return False
 
         # Check effective permissions (WHAT the user can do)
@@ -172,6 +175,23 @@ class AuthorizationService:
         if not cls.can(user=user, permission=permission, resource=resource, action=action):
             from rest_framework.exceptions import PermissionDenied
             raise PermissionDenied(detail=f"Permission denied: {permission}")
+
+    @classmethod
+    def can_any(cls, user=None, permissions: Optional[List[str]] = None, resource=None, action: str = "view", **kwargs) -> bool:
+        """Returns True if the user satisfies at least one of the specified permissions within scope."""
+        perms_list = permissions or []
+        for perm in perms_list:
+            if cls.can(user=user, permission=perm, resource=resource, action=action, **kwargs):
+                return True
+        return False
+
+    @classmethod
+    def require_any(cls, *, user, permissions: List[str], resource=None, action: str = "view"):
+        """Enforces that the user satisfies at least one permission in permissions within scope."""
+        if not cls.can_any(user=user, permissions=permissions, resource=resource, action=action):
+            from rest_framework.exceptions import PermissionDenied
+            joined = " or ".join(permissions)
+            raise PermissionDenied(detail=f"Permission denied: {joined}")
 
     @classmethod
     def get_user_effective_permissions(cls, user) -> List[str]:

@@ -18,7 +18,9 @@ export interface NavigationItem {
   description?: string;
   allowedRoles?: UserRole[];
   requiredPermission?: string;
+  requiredAnyPermission?: string[];
   moduleCode?: string;
+  anyModuleCode?: string[];
   children?: NavigationItem[];
   exact?: boolean;
 }
@@ -29,7 +31,9 @@ export interface NavigationGroup {
   items: NavigationItem[];
   allowedRoles?: UserRole[];
   requiredPermission?: string;
+  requiredAnyPermission?: string[];
   moduleCode?: string;
+  anyModuleCode?: string[];
 }
 
 export interface NavigationContextState {

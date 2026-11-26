@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import Dialog from "@mui/material/Dialog";
 import DialogContent from "@mui/material/DialogContent";
 import Button from "@mui/material/Button";
@@ -66,8 +66,21 @@ export const GovernanceWeeklyUpdateModal: React.FC<GovernanceWeeklyUpdateModalPr
     }
   };
 
+  const MANDATORY_STATUS_CHANGE_MSG =
+    "Please enter Action taken / progress achieved before changing the task status.";
+  const DEFAULT_WEEKLY_WORK_MSG =
+    "Please describe action taken / progress achieved during this reporting week.";
+
+  const getInitialModalStatus = (
+    act: GovernanceActionPoint | null
+  ): "Open" | "WIP" | "Closed" | "On Hold" => {
+    if (!act) return "WIP";
+    return act.status === "Closed" ? "Closed" : act.status === "Open" ? "Open" : "WIP";
+  };
+
   const [reportingWeek, setReportingWeek] = useState(getDefaultWeek());
   const [workCompleted, setWorkCompleted] = useState("");
+  const [workCompletedError, setWorkCompletedError] = useState<string | null>(null);
   const [progressPercent, setProgressPercent] = useState<number>(0);
   const [achievements, setAchievements] = useState("");
   const [blockers, setBlockers] = useState("");
@@ -80,54 +93,72 @@ export const GovernanceWeeklyUpdateModal: React.FC<GovernanceWeeklyUpdateModalPr
   const [allowRevision, setAllowRevision] = useState(false);
   const [history, setHistory] = useState<GovernanceWeeklyUpdate[]>([]);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const workCompletedInputRef = useRef<HTMLInputElement | HTMLTextAreaElement | null>(null);
 
   useEffect(() => {
-    if (action && open) {
-      setProgressPercent(action.current_progress_percent || 0);
-      setStatus(action.status === "Closed" ? "Closed" : action.status === "Open" ? "Open" : "WIP");
-      setReportingWeek(getDefaultWeek());
-      setWorkCompleted("");
-      setAchievements("");
-      setBlockers("");
-      setNextWeekPlan("");
-      setClosureEvidence("");
-      setRevisedTargetDate("");
-      setActualClosureDate(action.actual_closure_date || "");
-      setAllowRevision(false);
-      setErrorMsg(null);
+    if (!action || !open) return;
+    let isCancelled = false;
 
-      const updaterName =
-        user?.name ||
-        user?.username ||
-        action.owner?.full_name ||
-        action.owner?.username ||
-        action.owner_name_override ||
-        "";
-      setUpdatedBy(updaterName);
+    setProgressPercent(action.current_progress_percent || 0);
+    setStatus(getInitialModalStatus(action));
+    setReportingWeek(getDefaultWeek());
+    setWorkCompleted("");
+    setWorkCompletedError(null);
+    setAchievements("");
+    setBlockers("");
+    setNextWeekPlan("");
+    setClosureEvidence("");
+    setRevisedTargetDate("");
+    setActualClosureDate(action.actual_closure_date || "");
+    setAllowRevision(false);
+    setErrorMsg(null);
 
-      // Fetch update history
-      governanceService
-        .getWeeklyUpdates(action.id)
-        .then((res) => {
+    const updaterName =
+      user?.name ||
+      user?.username ||
+      action.owner?.full_name ||
+      action.owner?.username ||
+      action.owner_name_override ||
+      "";
+    setUpdatedBy(updaterName);
+
+    // Fetch update history
+    governanceService
+      .getWeeklyUpdates(action.id)
+      .then((res) => {
+        if (!isCancelled) {
           setHistory(Array.isArray(res) ? res : []);
-        })
-        .catch(() => {
+        }
+      })
+      .catch(() => {
+        if (!isCancelled) {
           setHistory([]);
-        });
-    }
-  }, [action, open, user]);
+        }
+      });
+
+    return () => {
+      isCancelled = true;
+    };
+  }, [action?.id, open]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!action) return;
 
-    if (!reportingWeek.trim()) {
-      setErrorMsg("Reporting week is required.");
+    const initialModalStatus = getInitialModalStatus(action);
+    const isStatusChanged = status !== initialModalStatus;
+
+    if (!workCompleted.trim()) {
+      const validationMsg = isStatusChanged ? MANDATORY_STATUS_CHANGE_MSG : DEFAULT_WEEKLY_WORK_MSG;
+      setWorkCompletedError(validationMsg);
+      workCompletedInputRef.current?.focus();
       return;
     }
 
-    if (!workCompleted.trim()) {
-      setErrorMsg("Please describe action taken / progress achieved during this reporting week.");
+    setWorkCompletedError(null);
+
+    if (!reportingWeek.trim()) {
+      setErrorMsg("Reporting week is required.");
       return;
     }
 
@@ -164,6 +195,13 @@ export const GovernanceWeeklyUpdateModal: React.FC<GovernanceWeeklyUpdateModalPr
       });
       onClose();
     } catch (err: any) {
+      const apiWorkErr = err?.response?.data?.errors?.work_completed;
+      if (apiWorkErr) {
+        const workMsg = Array.isArray(apiWorkErr) ? apiWorkErr.join(" ") : String(apiWorkErr);
+        setWorkCompletedError(workMsg);
+        workCompletedInputRef.current?.focus();
+        return;
+      }
       const msg =
         err?.response?.data?.errors?.reporting_week ||
         err?.response?.data?.errors ||
@@ -179,8 +217,8 @@ export const GovernanceWeeklyUpdateModal: React.FC<GovernanceWeeklyUpdateModalPr
   const overdueText = action.is_overdue
     ? `${action.ageing_days || 0} days overdue`
     : action.ageing_days > 0
-    ? `${action.ageing_days} days ageing`
-    : "on track";
+      ? `${action.ageing_days} days ageing`
+      : "on track";
 
   const circleName = action.circle?.code || action.circle?.name || "Circle";
   const functionName = action.function_area || "General";
@@ -264,7 +302,7 @@ export const GovernanceWeeklyUpdateModal: React.FC<GovernanceWeeklyUpdateModalPr
         </Typography>
       </Box>
 
-      <form onSubmit={handleSubmit}>
+      <form onSubmit={handleSubmit} noValidate>
         <DialogContent sx={{ p: 0, display: "flex", flexDirection: "column", gap: 2.2 }}>
           {errorMsg && (
             <Alert severity="error" onClose={() => setErrorMsg(null)}>
@@ -434,16 +472,38 @@ export const GovernanceWeeklyUpdateModal: React.FC<GovernanceWeeklyUpdateModalPr
 
           {/* Action taken / progress achieved */}
           <Box>
-            <Typography sx={{ fontSize: "0.82rem", fontWeight: 600, color: colorTokens.text.secondary, mb: 0.75 }}>
-              Action taken / progress achieved
+            <Typography
+              component="label"
+              htmlFor="weekly-action-taken-input"
+              sx={{
+                display: "inline-block",
+                fontSize: "0.82rem",
+                fontWeight: 600,
+                color: workCompletedError ? colorTokens.status.error.main : colorTokens.text.secondary,
+                mb: 0.75,
+              }}
+            >
+              Action taken / progress achieved{" "}
+              <Box component="span" sx={{ color: colorTokens.status.error.main, fontWeight: 700 }}>
+                *
+              </Box>
             </Typography>
             <TextField
+              id="weekly-action-taken-input"
+              inputRef={workCompletedInputRef}
               value={workCompleted}
-              onChange={(e) => setWorkCompleted(e.target.value)}
+              onChange={(e) => {
+                const nextVal = e.target.value;
+                setWorkCompleted(nextVal);
+                if (nextVal.trim()) {
+                  setWorkCompletedError(null);
+                }
+              }}
               placeholder="What action has been taken and what progress has been achieved?"
               multiline
               rows={3}
-              required
+              error={Boolean(workCompletedError)}
+              helperText={workCompletedError || undefined}
               fullWidth
               size="small"
             />

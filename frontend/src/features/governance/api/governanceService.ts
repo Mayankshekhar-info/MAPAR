@@ -207,17 +207,86 @@ export const governanceService = {
   },
 
   async downloadEvidence(evidenceId: number, fileName: string): Promise<void> {
-    const res = await api.get(`/governance/evidence/${evidenceId}/download/`, {
-      responseType: "blob",
-    });
-    const blob = new Blob([res.data]);
+    let res: any;
+    try {
+      res = await api.get(`/governance/evidence/${evidenceId}/download/`, {
+        responseType: "blob",
+        timeout: 120000,
+      });
+    } catch (err: any) {
+      let message = "Failed to download evidence file.";
+      const errData = err?.response?.data;
+      if (errData instanceof Blob) {
+        try {
+          const text = await errData.text();
+          const parsed = JSON.parse(text);
+          message = parsed?.errors || parsed?.detail || parsed?.message || message;
+        } catch {
+          if (err?.response?.status === 403) {
+            message = "You do not have permission to download this evidence file.";
+          } else if (err?.response?.status === 404) {
+            message = "Evidence file could not be located in storage.";
+          }
+        }
+      } else if (typeof errData?.errors === "string") {
+        message = errData.errors;
+      } else if (typeof errData?.detail === "string") {
+        message = errData.detail;
+      } else if (err?.message) {
+        message = err.message;
+      }
+      throw new Error(typeof message === "object" ? JSON.stringify(message) : String(message));
+    }
+
+    const contentType = String(res.headers?.["content-type"] || res.data?.type || "");
+    if (contentType.includes("application/json") || contentType.includes("text/html")) {
+      if (res.data instanceof Blob && typeof res.data.text === "function") {
+        const text = await res.data.text();
+        try {
+          const parsed = JSON.parse(text);
+          throw new Error(parsed?.errors || parsed?.detail || parsed?.message || "Failed to download evidence file.");
+        } catch (parseErr: any) {
+          if (parseErr instanceof Error && parseErr.message && !parseErr.message.includes("JSON")) {
+            throw parseErr;
+          }
+        }
+      }
+      throw new Error("Server returned an unexpected response instead of the requested document.");
+    }
+
+    const disposition = String(res.headers?.["content-disposition"] || "");
+    let headerFileName = "";
+    const utf8Match = disposition.match(/filename\*=UTF-8''([^;]+)/i);
+    if (utf8Match?.[1]) {
+      try {
+        headerFileName = decodeURIComponent(utf8Match[1].trim());
+      } catch {
+        headerFileName = utf8Match[1].trim();
+      }
+    } else {
+      const asciiMatch = disposition.match(/filename="?([^";]+)"?/i);
+      if (asciiMatch?.[1]) {
+        headerFileName = asciiMatch[1].trim();
+      }
+    }
+
+    const resolvedName = (fileName || headerFileName || `evidence_${evidenceId}`).split(/[\\/]/).pop() || `evidence_${evidenceId}`;
+    const blob = new Blob([res.data], { type: contentType || "application/octet-stream" });
+    if (blob.size === 0) {
+      throw new Error("Downloaded evidence file is empty.");
+    }
+
+    const blobUrl = window.URL.createObjectURL(blob);
     const link = document.createElement("a");
-    link.href = window.URL.createObjectURL(blob);
-    link.download = fileName || `evidence_${evidenceId}`;
+    link.href = blobUrl;
+    link.download = resolvedName;
+    link.style.display = "none";
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
-    window.URL.revokeObjectURL(link.href);
+    window.setTimeout(() => {
+      window.URL.revokeObjectURL(blobUrl);
+    }, 60000);
   },
 
   async getMyEvidence(params: { search?: string; page?: number; page_size?: number } = {}): Promise<MyEvidenceListResponse> {

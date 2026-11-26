@@ -168,7 +168,18 @@ export const MAPAR_NAVIGATION_CONFIG: NavigationGroup[] = [
     id: "administration",
     title: "ADMINISTRATION",
     moduleCode: "admin",
+    anyModuleCode: ["admin", "users"],
     requiredPermission: "admin.view",
+    requiredAnyPermission: [
+      "admin.view",
+      "admin.create",
+      "admin.edit",
+      "admin.manage",
+      "users.view",
+      "users.create",
+      "users.edit",
+      "users.manage",
+    ],
     items: [
       {
         id: "users",
@@ -176,7 +187,18 @@ export const MAPAR_NAVIGATION_CONFIG: NavigationGroup[] = [
         path: "/users",
         iconName: "ManageAccounts",
         moduleCode: "admin",
+        anyModuleCode: ["admin", "users"],
         requiredPermission: "admin.view",
+        requiredAnyPermission: [
+          "admin.view",
+          "admin.create",
+          "admin.edit",
+          "admin.manage",
+          "users.view",
+          "users.create",
+          "users.edit",
+          "users.manage",
+        ],
         description: "Enterprise users, status, circle assignments, lockouts",
       },
       {

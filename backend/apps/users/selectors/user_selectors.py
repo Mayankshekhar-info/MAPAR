@@ -65,8 +65,15 @@ def get_users_list(
         "sub_department__department__domain__circle__project__sub_company__main_company",
         "circle__project__sub_company__main_company",
     ).prefetch_related(
-        "user_roles__role"
-    ).order_by("-date_joined")
+        "user_roles__role",
+        "access_scopes__main_company",
+        "access_scopes__sub_company",
+        "access_scopes__project",
+        "access_scopes__circle",
+        "access_scopes__domain",
+        "access_scopes__department",
+        "access_scopes__sub_department",
+    ).order_by("-date_joined", "-id")
 
     # Scope enforcement
     if request_user:

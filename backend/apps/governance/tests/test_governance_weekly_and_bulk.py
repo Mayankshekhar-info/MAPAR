@@ -448,4 +448,181 @@ def test_summary_metrics_owner_and_my_progress_metrics(weekly_bulk_setup):
     assert found_owner["wip"] == 1
 
 
+@pytest.mark.django_db
+@pytest.mark.parametrize("bad_work_completed", ["", "   ", "\t\n  "])
+@pytest.mark.parametrize(
+    "target_status,initial_status",
+    [
+        ("WIP", GovernanceActionPoint.Status.OPEN),
+        ("In Progress", GovernanceActionPoint.Status.OPEN),
+        ("On Hold", GovernanceActionPoint.Status.OPEN),
+        ("Closed", GovernanceActionPoint.Status.OPEN),
+        ("Open", GovernanceActionPoint.Status.WIP),
+    ],
+)
+def test_direct_status_change_api_rejects_empty_or_whitespace_action_taken(
+    weekly_bulk_setup, target_status, initial_status, bad_work_completed
+):
+    """
+    Direct API calls changing task status via weekly-updates must reject empty or
+    whitespace-only work_completed across Open, In Progress/WIP, On Hold, and Closed,
+    leaving the task status, progress, and update history untouched.
+    """
+    client = APIClient()
+    owner = weekly_bulk_setup["owner"]
+    action = weekly_bulk_setup["action1"] if initial_status == GovernanceActionPoint.Status.WIP else weekly_bulk_setup["action2"]
+    action.evidence_required = False
+    action.review_workflow_status = GovernanceActionPoint.ReviewWorkflowStatus.APPROVED
+    action.current_progress_percent = 25
+    action.last_update = "Existing intact summary"
+    action.save()
+
+    client.force_authenticate(user=owner)
+
+    resp = client.post(
+        f"/api/v1/governance/actions/{action.id}/weekly-updates/",
+        {
+            "reporting_week": "2026-W48",
+            "work_completed": bad_work_completed,
+            "progress_percent": 90,
+            "status": target_status,
+        },
+        format="json",
+    )
+
+    assert resp.status_code == 400
+    assert resp.data["success"] is False
+    assert (
+        "Please enter Action taken / progress achieved before changing the task status."
+        in str(resp.data["errors"]["work_completed"])
+    )
+
+    action.refresh_from_db()
+    assert action.status == initial_status
+    assert action.current_progress_percent == 25
+    assert action.last_update == "Existing intact summary"
+    assert GovernanceWeeklyUpdate.objects.filter(action_point=action).count() == 0
+
+
+@pytest.mark.django_db
+def test_direct_status_change_api_omitted_and_patch_and_bulk_rejected_and_valid_succeeds(weekly_bulk_setup):
+    """
+    Verifies omitted work_completed on POST weekly-updates, PATCH weekly-update revision,
+    and POST weekly-updates/bulk-submit are all rejected without partial updates, while
+    valid Action taken / progress achieved details succeed for Open, In Progress, On Hold, and Closed.
+    """
+    client = APIClient()
+    owner = weekly_bulk_setup["owner"]
+    action1 = weekly_bulk_setup["action1"]
+    action2 = weekly_bulk_setup["action2"]
+    action2.evidence_required = False
+    action2.review_workflow_status = GovernanceActionPoint.ReviewWorkflowStatus.APPROVED
+    action2.save()
+    client.force_authenticate(user=owner)
+
+    # 1. Omitted work_completed on POST
+    resp_omitted = client.post(
+        f"/api/v1/governance/actions/{action2.id}/weekly-updates/",
+        {"reporting_week": "2026-W48", "progress_percent": 60, "status": "WIP"},
+        format="json",
+    )
+    assert resp_omitted.status_code == 400
+    assert "Please enter Action taken / progress achieved before changing the task status." in str(
+        resp_omitted.data["errors"]["work_completed"]
+    )
+    action2.refresh_from_db()
+    assert action2.status == GovernanceActionPoint.Status.OPEN
+    assert action2.current_progress_percent == 0
+
+    # 2. Bulk submit with spaces-only work_completed and status change -> rejected with 400
+    bulk_bad = client.post(
+        "/api/v1/governance/weekly-updates/bulk-submit/",
+        {
+            "task_ids": [action1.id, action2.id],
+            "reporting_week": "2026-W48",
+            "work_completed": "    ",
+            "progress_percent": 80,
+            "status": "Closed",
+        },
+        format="json",
+    )
+    assert bulk_bad.status_code == 400
+    assert "Please enter Action taken / progress achieved before changing the task status." in str(
+        bulk_bad.data["errors"]["work_completed"]
+    )
+    assert GovernanceWeeklyUpdate.objects.filter(reporting_week="2026-W48").count() == 0
+
+    # 3. Valid Open -> WIP (In Progress / On Hold) -> Closed -> Open transitions succeed
+    ok_wip = client.post(
+        f"/api/v1/governance/actions/{action2.id}/weekly-updates/",
+        {
+            "reporting_week": "2026-W48",
+            "work_completed": "Started cable procurement and vendor quotes.",
+            "progress_percent": 40,
+            "status": "WIP",
+        },
+        format="json",
+    )
+    assert ok_wip.status_code == 201
+    action2.refresh_from_db()
+    assert action2.status == GovernanceActionPoint.Status.WIP
+    update_id = ok_wip.data["weekly_update"]["id"]
+
+    # 4. PATCH weekly-update with blank work_completed and status change -> rejected
+    patch_bad = client.patch(
+        f"/api/v1/governance/weekly-updates/{update_id}/",
+        {"work_completed": "   ", "status": "Closed"},
+        format="json",
+    )
+    assert patch_bad.status_code == 400
+    assert "Please enter Action taken / progress achieved before changing the task status." in str(
+        patch_bad.data["errors"]["work_completed"]
+    )
+    action2.refresh_from_db()
+    assert action2.status == GovernanceActionPoint.Status.WIP
+
+    # 5. Valid On Hold -> succeeds
+    ok_hold = client.post(
+        f"/api/v1/governance/actions/{action2.id}/weekly-updates/",
+        {
+            "reporting_week": "2026-W48",
+            "work_completed": "Awaiting vendor tax clearance before PO release.",
+            "progress_percent": 40,
+            "status": "On Hold",
+        },
+        format="json",
+    )
+    assert ok_hold.status_code == 201
+
+    # 6. Valid Closed -> succeeds
+    ok_closed = client.post(
+        f"/api/v1/governance/actions/{action2.id}/weekly-updates/",
+        {
+            "reporting_week": "2026-W49",
+            "work_completed": "Cables delivered and inspected on site.",
+            "progress_percent": 100,
+            "status": "Closed",
+        },
+        format="json",
+    )
+    assert ok_closed.status_code == 201
+    action2.refresh_from_db()
+    assert action2.status == GovernanceActionPoint.Status.CLOSED
+
+    # 7. Valid Open entry after Closed -> succeeds
+    ok_open = client.post(
+        f"/api/v1/governance/actions/{action1.id}/weekly-updates/",
+        {
+            "reporting_week": "2026-W49",
+            "work_completed": "Reopened observation log for supplemental check.",
+            "progress_percent": 50,
+            "status": "Open",
+        },
+        format="json",
+    )
+    assert ok_open.status_code == 201
+    assert ok_open.data["weekly_update"]["status"] == "Open"
+
+
+
 

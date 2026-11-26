@@ -52,11 +52,26 @@ class GovernanceWeeklyUpdateService:
         if not cls.can_update_weekly(action_point, user):
             raise PermissionDenied("You are not authorized to submit weekly progress for this action point.")
 
+        raw_status = str(data.get("status") or "").strip()
+        normalized_requested_status = (
+            GovernanceActionPoint.Status.WIP
+            if raw_status in ["In Progress", "On Hold"]
+            else raw_status
+        )
+        is_status_change = bool(raw_status) and (
+            raw_status == "On Hold" or normalized_requested_status != action_point.status
+        )
+
+        work_completed = str(data.get("work_completed") or "").strip()
+        if is_status_change and not work_completed:
+            raise ValidationError({
+                "work_completed": "Please enter Action taken / progress achieved before changing the task status."
+            })
+
         reporting_week = str(data.get("reporting_week") or "").strip()
         if not reporting_week:
             raise ValidationError({"reporting_week": "Reporting week identifier is required (e.g. 2026-W42)."})
 
-        work_completed = str(data.get("work_completed") or "").strip()
         if not work_completed:
             raise ValidationError({"work_completed": "Work completed description is required."})
 
@@ -68,7 +83,7 @@ class GovernanceWeeklyUpdateService:
         except (ValueError, TypeError):
             raise ValidationError({"progress_percent": "Progress percentage must be an integer between 0 and 100."})
 
-        status_val = data.get("status") or GovernanceActionPoint.Status.WIP
+        status_val = normalized_requested_status or GovernanceActionPoint.Status.WIP
         if status_val not in GovernanceActionPoint.Status.values:
             status_val = GovernanceActionPoint.Status.WIP
 

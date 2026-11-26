@@ -32,10 +32,28 @@ class RoleListView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        AuthorizationService.require(user=request.user, permission="admin.view")
+        AuthorizationService.require_any(
+            user=request.user,
+            permissions=[
+                "admin.view", "admin.create", "admin.edit", "admin.manage",
+                "users.view", "users.create", "users.edit", "users.manage",
+            ],
+            action="view",
+        )
         search = request.query_params.get("search")
         role_status = request.query_params.get("status")
+        assignable_only = str(request.query_params.get("assignable", "")).lower() in ("1", "true", "yes")
         roles = get_roles_list(search=search, status=role_status)
+        if assignable_only and not (
+            getattr(request.user, "is_superuser", False) or getattr(request.user, "role", None) == "SUPER_ADMIN"
+        ):
+            from apps.authorization.models import AccessRole
+            from apps.users.services.user_service import UserService
+            role_objs = {r.id: r for r in AccessRole.objects.filter(id__in=[item["id"] for item in roles])}
+            roles = [
+                item for item in roles
+                if item["id"] in role_objs and UserService.is_role_assignable_by(role_objs[item["id"]], request.user)
+            ]
         return Response({"success": True, "count": len(roles), "roles": roles})
 
     def post(self, request):
@@ -109,14 +127,30 @@ class AccessScopeListView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        AuthorizationService.require(user=request.user, permission="admin.view")
+        AuthorizationService.require_any(
+            user=request.user,
+            permissions=[
+                "admin.view", "admin.create", "admin.edit", "admin.manage",
+                "users.view", "users.create", "users.edit", "users.manage",
+            ],
+            action="view",
+        )
         user_id_param = request.query_params.get("user_id")
         user_id = int(user_id_param) if user_id_param and user_id_param.isdigit() else None
+        req_scope = AuthorizationService.get_user_hierarchy_scope(request.user)
+        if not req_scope.is_unrestricted and user_id is not None and not req_scope.is_user_allowed(user_id):
+            return Response({"success": True, "count": 0, "scopes": []})
         scopes = get_user_scopes_list(user_id=user_id)
+        if not req_scope.is_unrestricted:
+            scopes = [s for s in scopes if req_scope.is_user_allowed(s["user_id"])]
         return Response({"success": True, "count": len(scopes), "scopes": scopes})
 
     def post(self, request):
-        AuthorizationService.require(user=request.user, permission="admin.create")
+        AuthorizationService.require_any(
+            user=request.user,
+            permissions=["admin.create", "admin.manage", "users.create", "users.manage"],
+            action="create",
+        )
         serializer = AssignScopeSerializer(data=request.data)
         if not serializer.is_valid():
             return Response({"success": False, "errors": serializer.errors}, status=status.HTTP_400_BAD_REQUEST)
@@ -139,10 +173,20 @@ class AccessScopeDetailView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request, pk):
-        AuthorizationService.require(user=request.user, permission="admin.view")
+        AuthorizationService.require_any(
+            user=request.user,
+            permissions=[
+                "admin.view", "admin.edit", "admin.manage",
+                "users.view", "users.edit", "users.manage",
+            ],
+            action="view",
+        )
         from apps.authorization.models import UserAccessScope
         try:
             scope = UserAccessScope.objects.get(id=pk)
+            req_scope = AuthorizationService.get_user_hierarchy_scope(request.user)
+            if not req_scope.is_unrestricted and not req_scope.is_user_allowed(scope.user_id):
+                return Response({"success": False, "detail": "Scope not found."}, status=status.HTTP_404_NOT_FOUND)
             scopes = get_user_scopes_list(user_id=scope.user.id)
             matched = next((s for s in scopes if s["id"] == pk), None)
             if not matched:
@@ -152,7 +196,11 @@ class AccessScopeDetailView(APIView):
             return Response({"success": False, "detail": "Scope not found."}, status=status.HTTP_404_NOT_FOUND)
 
     def patch(self, request, pk):
-        AuthorizationService.require(user=request.user, permission="admin.edit")
+        AuthorizationService.require_any(
+            user=request.user,
+            permissions=["admin.edit", "admin.manage", "users.edit", "users.manage"],
+            action="edit",
+        )
         serializer = UpdateScopeSerializer(data=request.data)
         if not serializer.is_valid():
             return Response({"success": False, "errors": serializer.errors}, status=status.HTTP_400_BAD_REQUEST)
@@ -166,7 +214,11 @@ class AccessScopeDetailView(APIView):
             return Response({"success": False, "errors": e.message_dict if hasattr(e, "message_dict") else str(e)}, status=status.HTTP_400_BAD_REQUEST)
 
     def delete(self, request, pk):
-        AuthorizationService.require(user=request.user, permission="admin.delete")
+        AuthorizationService.require_any(
+            user=request.user,
+            permissions=["admin.delete", "admin.manage", "users.delete", "users.manage"],
+            action="delete",
+        )
         try:
             ScopeService.delete_user_scope(pk, admin_user=request.user)
             return Response({"success": True, "detail": "Access scope revoked successfully."})
@@ -181,7 +233,17 @@ class UserEffectiveAccessView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request, pk):
-        AuthorizationService.require(user=request.user, permission="admin.view")
+        AuthorizationService.require_any(
+            user=request.user,
+            permissions=[
+                "admin.view", "admin.edit", "admin.manage",
+                "users.view", "users.edit", "users.manage",
+            ],
+            action="view",
+        )
+        req_scope = AuthorizationService.get_user_hierarchy_scope(request.user)
+        if not req_scope.is_unrestricted and not req_scope.is_user_allowed(pk):
+            return Response({"success": False, "detail": "User not found."}, status=status.HTTP_404_NOT_FOUND)
         data = get_user_effective_access(pk)
         if not data:
             return Response({"success": False, "detail": "User not found."}, status=status.HTTP_404_NOT_FOUND)

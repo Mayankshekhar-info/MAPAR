@@ -1,4 +1,4 @@
-from typing import Dict, Any
+from typing import Dict, Any, Optional
 from django.db import transaction
 from django.core.exceptions import ValidationError
 from django.contrib.auth.password_validation import validate_password
@@ -13,6 +13,115 @@ class UserService:
     """
     Business logic and transactional lifecycle management for User Accounts.
     """
+
+    @classmethod
+    def _is_superadmin(cls, user) -> bool:
+        return bool(
+            user
+            and (getattr(user, "is_superuser", False) or getattr(user, "role", None) == "SUPER_ADMIN")
+        )
+
+    @classmethod
+    def validate_role_assignment(
+        cls,
+        admin_user,
+        role_code: Optional[str] = None,
+        access_role: Optional[AccessRole] = None,
+    ) -> None:
+        """
+        Ensures delegated (non-Super-Admin) administrators cannot assign Super Admin,
+        enterprise-unrestricted corporate roles (when scoped), or roles whose active
+        permissions exceed the creator's own effective permissions.
+        """
+        if not admin_user or cls._is_superadmin(admin_user):
+            return
+
+        effective_code = (access_role.code if access_role else role_code or "").strip().upper()
+        if effective_code == "SUPER_ADMIN" or (role_code and role_code.strip().upper() == "SUPER_ADMIN"):
+            raise ValidationError({"role": "You are not authorized to assign the Super Admin role."})
+
+        admin_scope = AuthorizationService.get_user_hierarchy_scope(admin_user)
+        if not admin_scope.is_unrestricted and effective_code in ("MANAGEMENT", "EXECUTIVE", "CORPORATE_DOMAIN_LEAD"):
+            raise ValidationError({"role": f"Scoped administrators cannot assign enterprise-wide role '{effective_code}'."})
+
+        if access_role:
+            creator_perms = set(AuthorizationService.get_user_effective_permissions(admin_user))
+            # Map users.<act> <-> admin.<act> equivalence for delegated user administration permissions
+            expanded_creator_perms = set(creator_perms)
+            for p in list(creator_perms):
+                if p.startswith("admin."):
+                    expanded_creator_perms.add("users." + p.split(".", 1)[1])
+                elif p.startswith("users."):
+                    expanded_creator_perms.add("admin." + p.split(".", 1)[1])
+
+            role_perms = set(
+                access_role.role_permissions.filter(is_denied=False, permission__is_active=True)
+                .values_list("permission__code", flat=True)
+            )
+            extra_perms = role_perms - expanded_creator_perms
+            if extra_perms and "*.*" not in creator_perms:
+                raise ValidationError({
+                    "role": f"You cannot assign role '{access_role.name}' because it grants permissions you do not hold."
+                })
+
+    @classmethod
+    def is_role_assignable_by(cls, access_role: AccessRole, admin_user) -> bool:
+        """Returns True if admin_user is permitted to assign the given AccessRole."""
+        try:
+            cls.validate_role_assignment(admin_user, role_code=access_role.code, access_role=access_role)
+            return True
+        except ValidationError:
+            return False
+
+    @classmethod
+    def _build_default_scope_for_creator(cls, admin_user, admin_scope) -> Dict[str, Any]:
+        """
+        Derives a default view-level UserAccessScope within the creator's authorized branch
+        when a scoped delegated administrator creates a user without explicitly specifying scope fields.
+        """
+        creator_scope = (
+            UserAccessScope.objects.filter(user=admin_user)
+            .exclude(scope_type__in=["GLOBAL", "CORPORATE"])
+            .order_by("id")
+            .first()
+        )
+        if creator_scope:
+            if creator_scope.sub_department_id:
+                return {"sub_department_id": creator_scope.sub_department_id, "team_id": creator_scope.sub_department_id, "circle_id": creator_scope.circle_id, "can_view": True, "actions": ["view"]}
+            if creator_scope.department_id:
+                return {"department_id": creator_scope.department_id, "domain_id": creator_scope.domain_id, "circle_id": creator_scope.circle_id, "can_view": True, "actions": ["view"]}
+            if creator_scope.domain_id:
+                return {"domain_id": creator_scope.domain_id, "circle_id": creator_scope.circle_id, "can_view": True, "actions": ["view"]}
+            if creator_scope.circle_id:
+                return {"circle_id": creator_scope.circle_id, "can_view": True, "actions": ["view"]}
+            assigned_cir = creator_scope.assigned_circles.first()
+            if assigned_cir:
+                return {"circle_id": assigned_cir.circle_id, "can_view": True, "actions": ["view"]}
+            if creator_scope.project_id:
+                return {"project_id": creator_scope.project_id, "can_view": True, "actions": ["view"]}
+            if creator_scope.sub_company_id:
+                return {"sub_company_id": creator_scope.sub_company_id, "can_view": True, "actions": ["view"]}
+            if creator_scope.main_company_id:
+                return {"main_company_id": creator_scope.main_company_id, "can_view": True, "actions": ["view"]}
+
+        if getattr(admin_user, "sub_department_id", None):
+            return {"sub_department_id": admin_user.sub_department_id, "team_id": admin_user.sub_department_id, "circle_id": getattr(admin_user, "circle_id", None), "can_view": True, "actions": ["view"]}
+        if getattr(admin_user, "circle_id", None):
+            return {"circle_id": admin_user.circle_id, "can_view": True, "actions": ["view"]}
+
+        if admin_scope.team_ids:
+            tid = sorted(admin_scope.team_ids)[0]
+            return {"sub_department_id": tid, "team_id": tid, "can_view": True, "actions": ["view"]}
+        if admin_scope.circle_ids:
+            return {"circle_id": sorted(admin_scope.circle_ids)[0], "can_view": True, "actions": ["view"]}
+        if admin_scope.project_ids:
+            return {"project_id": sorted(admin_scope.project_ids)[0], "can_view": True, "actions": ["view"]}
+        if admin_scope.sub_company_ids:
+            return {"sub_company_id": sorted(admin_scope.sub_company_ids)[0], "can_view": True, "actions": ["view"]}
+        if admin_scope.main_company_ids:
+            return {"main_company_id": sorted(admin_scope.main_company_ids)[0], "can_view": True, "actions": ["view"]}
+
+        raise ValidationError({"scopes": "An organization scope within your authorized branch is required to create a user."})
 
     @classmethod
     @transaction.atomic
@@ -45,11 +154,25 @@ class UserService:
         if User.objects.filter(email=email).exists():
             raise ValidationError({"email": f"User with email '{email}' already exists."})
 
+        # Resolve role early and validate role assignment authorization before creating user
+        access_role = None
+        if role_id:
+            access_role = AccessRole.objects.filter(id=role_id, status="ACTIVE").first()
+            if not access_role:
+                raise ValidationError({"role_id": "Selected Enterprise Role does not exist or is inactive."})
+        elif role_code:
+            access_role = AccessRole.objects.filter(code=role_code, status="ACTIVE").first()
+
+        cls.validate_role_assignment(admin_user, role_code=role_code, access_role=access_role)
+        if access_role:
+            role_code = access_role.code
+
+        scopes_list = list(data.get("scopes") or [])
+
         # Resolve sub_department (team) if provided
         circle = None
         sub_dept = None
         if sub_dept_id:
-
             try:
                 sub_dept = SubDepartment.objects.select_related(
                     "department__domain__circle__project__sub_company__main_company"
@@ -80,6 +203,15 @@ class UserService:
                 if circle_id and not admin_scope.is_circle_allowed(circle_id):
                     raise ValidationError({"circle_id": "Selected Circle is outside your authorized scope."})
 
+                # Ensure delegated administrators never create orphaned/unscoped global users
+                if not circle and not sub_dept and not scopes_list:
+                    default_scope = cls._build_default_scope_for_creator(admin_user, admin_scope)
+                    scopes_list = [default_scope]
+                    if default_scope.get("circle_id") and not circle:
+                        circle = Circle.objects.filter(id=default_scope["circle_id"]).first()
+                    if default_scope.get("sub_department_id") and not sub_dept:
+                        sub_dept = SubDepartment.objects.filter(id=default_scope["sub_department_id"]).first()
+
         # Create user using Django auth
         is_active = (status == "ACTIVE")
         user = User.objects.create_user(
@@ -99,13 +231,6 @@ class UserService:
             is_active=is_active,
         )
 
-        # Resolve role in AccessRole
-        access_role = None
-        if role_id:
-            access_role = AccessRole.objects.filter(id=role_id, status="ACTIVE").first()
-        elif role_code:
-            access_role = AccessRole.objects.filter(code=role_code, status="ACTIVE").first()
-
         if access_role:
             AccessUserRole.objects.create(
                 user=user,
@@ -121,10 +246,12 @@ class UserService:
             ModulePermissionService.sync_user_module_permissions(user, module_perms_data, admin_user)
 
         # Multi-Scope Assignment Support (Requirement 3, 4, 15)
-        scopes_list = data.get("scopes") or []
         if scopes_list:
             from apps.authorization.services.scope_service import ScopeService
             ScopeService.sync_user_scopes(user, scopes_list, admin_user)
+            user.refresh_from_db()
+            circle = user.circle
+            sub_dept = user.sub_department
         elif sub_dept:
             scope = UserAccessScope.objects.create(
                 user=user,
@@ -259,18 +386,20 @@ class UserService:
             else:
                 user.circle = None
 
-        if role_code is not None:
-            user.role = role_code
-
         # Update role mapping
         if role_id is not None or role_code is not None:
             access_role = None
             if role_id:
                 access_role = AccessRole.objects.filter(id=role_id, status="ACTIVE").first()
+                if not access_role:
+                    raise ValidationError({"role_id": "Selected Enterprise Role does not exist or is inactive."})
             elif role_code:
                 access_role = AccessRole.objects.filter(code=role_code, status="ACTIVE").first()
 
+            cls.validate_role_assignment(admin_user, role_code=role_code, access_role=access_role)
+
             if access_role:
+                user.role = access_role.code
                 AccessUserRole.objects.filter(user=user).delete()
                 AccessUserRole.objects.create(
                     user=user,
@@ -278,6 +407,8 @@ class UserService:
                     is_primary=True,
                     assigned_by=admin_user,
                 )
+            elif role_code is not None:
+                user.role = role_code
 
         if password:
             user.set_password(password)

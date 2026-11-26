@@ -9,6 +9,7 @@ from apps.notifications.models import (
 )
 from apps.notifications.services.reminder_scheduler_service import ReminderSchedulerService, SCHEDULE_SLOTS
 from apps.governance.models import GovernanceActionPoint
+from apps.identity.models import User
 
 
 def get_smtp_configuration_dto() -> Dict[str, Any]:
@@ -64,20 +65,21 @@ def get_schedule_overview_dto() -> Dict[str, Any]:
     current_ist = ReminderSchedulerService.get_current_ist_time()
     day_name = current_ist.strftime("%A")
 
-    unclosed_tasks_count = (
+    eligible_tasks_qs = ReminderSchedulerService.exclude_pending_document_review(
         GovernanceActionPoint.objects.exclude(status=GovernanceActionPoint.Status.CLOSED)
-        .filter(owner__isnull=False)
+        .filter(
+            owner__isnull=False,
+            owner__is_active=True,
+            owner__status__in=[User.Status.ACTIVE, User.Status.INVITED],
+        )
         .exclude(owner__email="")
-        .count()
     )
 
-    overdue_count = (
-        GovernanceActionPoint.objects.exclude(status=GovernanceActionPoint.Status.CLOSED)
-        .filter(owner__isnull=False)
-        .exclude(owner__email="")
-        .filter(current_target_date__lt=timezone.localdate())
-        .count()
-    )
+    unclosed_tasks_count = eligible_tasks_qs.count()
+
+    overdue_count = eligible_tasks_qs.filter(
+        current_target_date__lt=timezone.localdate()
+    ).count()
 
     # Delivery stats for current week
     today = timezone.localdate()

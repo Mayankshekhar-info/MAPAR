@@ -279,16 +279,32 @@ class ModulePermissionService:
         all_modules = {m.id: m for m in AccessModule.objects.filter(is_active=True)}
         code_to_mod = {m.code: m for m in all_modules.values()}
 
-        # Privilege escalation check: non-super admin cannot grant admin module if they don't have it
+        # Privilege escalation check: non-super admin cannot grant module permissions beyond their own access
         if admin_user and not (getattr(admin_user, "is_superuser", False) or getattr(admin_user, "role", None) == "SUPER_ADMIN"):
             from common.permissions.authorization import AuthorizationService
-            admin_mods = AuthorizationService.get_user_accessible_modules(admin_user)
+            admin_mods = set(AuthorizationService.get_user_accessible_modules(admin_user))
+            admin_perms = set(AuthorizationService.get_user_effective_permissions(admin_user))
+            if admin_mods & {"admin", "users"}:
+                admin_mods.update({"admin", "users"})
+
             for p in permissions_data:
                 m_code = p.get("module_code")
                 m_id = p.get("module_id")
                 target_code = m_code or (all_modules[m_id].code if m_id in all_modules else None)
-                if target_code == "admin" and "admin" not in admin_mods:
-                    raise ValidationError({"module_permissions": "You cannot grant administrative permissions."})
+                lvl = str(p.get("access_level") or "").upper()
+                if lvl == UserModulePermission.AccessLevel.NO_ACCESS:
+                    continue
+                if target_code and target_code not in admin_mods:
+                    if target_code in ("admin", "users"):
+                        raise ValidationError({"module_permissions": "You cannot grant administrative permissions."})
+                    raise ValidationError({"module_permissions": f"You cannot grant access to module '{target_code}' because you do not hold permission for it."})
+                if target_code and lvl == UserModulePermission.AccessLevel.WRITE:
+                    has_write = any(
+                        f"{target_code}.{act}" in admin_perms
+                        for act in ("create", "edit", "manage")
+                    )
+                    if not has_write and "*.*" not in admin_perms:
+                        raise ValidationError({"module_permissions": f"You cannot grant WRITE access to module '{target_code}' without write permission."})
 
         UserModulePermission.objects.filter(user=user).delete()
 

@@ -71,8 +71,8 @@ export const GovernanceDetailDrawer: React.FC<GovernanceDetailDrawerProps> = ({
   const handleDownloadFile = async (item: GovernanceEvidenceItem) => {
     try {
       await governanceService.downloadEvidence(item.id, item.file_name);
-    } catch {
-      alert("Failed to download evidence file.");
+    } catch (err: any) {
+      alert(err?.message || "Failed to download evidence file.");
     }
   };
 

@@ -1,5 +1,5 @@
-import React, { useState } from "react";
-import { useNavigate, Link as RouterLink } from "react-router-dom";
+import React, { useState, useEffect } from "react";
+import { useNavigate, useLocation, Link as RouterLink } from "react-router-dom";
 import Box from "@mui/material/Box";
 import Card from "@mui/material/Card";
 import Typography from "@mui/material/Typography";
@@ -17,16 +17,23 @@ import Stack from "@mui/material/Stack";
 import ArrowBackIcon from "@mui/icons-material/ArrowBack";
 import PersonAddOutlinedIcon from "@mui/icons-material/PersonAddOutlined";
 import AdminPanelSettingsOutlinedIcon from "@mui/icons-material/AdminPanelSettingsOutlined";
-import VpnKeyOutlinedIcon from "@mui/icons-material/VpnKeyOutlined";
+import AccountTreeOutlinedIcon from "@mui/icons-material/AccountTreeOutlined";
+import AddCircleOutlineIcon from "@mui/icons-material/AddCircleOutline";
 import NavigateNextIcon from "@mui/icons-material/NavigateNext";
 
 import { colorTokens, radiusTokens, shadowTokens } from "../../../app/theme/tokens";
-import { CreateUserPayload } from "../types/users.types";
+import { CreateUserPayload, OrganizationScopeItem } from "../types/users.types";
 import { useCreateUser } from "../hooks/useUsers";
 import { useRolesList } from "../../roles/hooks/useRoles";
+import { OrganizationScopeCard } from "../components/OrganizationScopeCard";
+import { OrganizationScopeDialog } from "../components/OrganizationScopeDialog";
+import { useAuth } from "../../auth";
 
 export const CreateUserPage: React.FC = () => {
   const navigate = useNavigate();
+  const location = useLocation();
+  const { user: currentUser } = useAuth();
+  const isSuperAdmin = Boolean(currentUser?.is_superuser || currentUser?.role === "SUPER_ADMIN");
 
   // Form Fields - Basic Information
   const [firstName, setFirstName] = useState("");
@@ -42,13 +49,88 @@ export const CreateUserPage: React.FC = () => {
   // Form Fields - Enterprise Role
   const [roleId, setRoleId] = useState<number | "">("");
 
+  // Form Fields - Organization Access Scopes
+  const [scopes, setScopes] = useState<OrganizationScopeItem[]>([]);
+  const [scopeDialogOpen, setScopeDialogOpen] = useState(false);
+  const [editingScope, setEditingScope] = useState<OrganizationScopeItem | null>(null);
+  const [editingScopeIndex, setEditingScopeIndex] = useState<number | null>(null);
+
   // Validation & Error Feedback
   const [formErrors, setFormErrors] = useState<Record<string, string>>({});
   const [serverError, setServerError] = useState<string | null>(null);
 
   // Queries & Mutations
-  const { data: rolesData, isLoading: loadingRoles } = useRolesList({ status: "ACTIVE" });
+  const { data: rolesData, isLoading: loadingRoles } = useRolesList({ status: "ACTIVE", assignable: true });
   const createUserMutation = useCreateUser();
+
+  useEffect(() => {
+    const initialHierarchy = (location.state as any)?.initialHierarchy;
+    if (initialHierarchy && scopes.length === 0) {
+      const hasAnyNode = Boolean(
+        initialHierarchy.main_company_id ||
+          initialHierarchy.sub_company_id ||
+          initialHierarchy.project_id ||
+          initialHierarchy.circle_id ||
+          initialHierarchy.domain_id ||
+          initialHierarchy.department_id ||
+          initialHierarchy.team_id ||
+          initialHierarchy.sub_department_id
+      );
+      if (hasAnyNode) {
+        setScopes([
+          {
+            main_company_id: initialHierarchy.main_company_id || null,
+            sub_company_id: initialHierarchy.sub_company_id || null,
+            project_id: initialHierarchy.project_id || null,
+            circle_id: initialHierarchy.circle_id || null,
+            domain_id: initialHierarchy.domain_id || null,
+            department_id: initialHierarchy.department_id || null,
+            team_id: initialHierarchy.team_id || initialHierarchy.sub_department_id || null,
+            sub_department_id: initialHierarchy.sub_department_id || initialHierarchy.team_id || null,
+            can_view: true,
+            actions: ["view"],
+          },
+        ]);
+      }
+    }
+  }, [location.state]);
+
+  const handleOpenAddScope = () => {
+    setEditingScope(null);
+    setEditingScopeIndex(null);
+    setScopeDialogOpen(true);
+  };
+
+  const handleOpenEditScope = (scope: OrganizationScopeItem, index: number) => {
+    setEditingScope(scope);
+    setEditingScopeIndex(index);
+    setScopeDialogOpen(true);
+  };
+
+  const handleRemoveScope = (index: number) => {
+    setScopes((prev) => prev.filter((_, i) => i !== index));
+  };
+
+  const handleSaveScope = (
+    savedScope: OrganizationScopeItem | OrganizationScopeItem[],
+    editIndex: number | null
+  ) => {
+    if (Array.isArray(savedScope)) {
+      setScopes((prev) => {
+        const existingCircleIds = new Set(
+          prev
+            .filter((s) => s.circle_id && !s.domain_id && !s.department_id && !s.team_id)
+            .map((s) => s.circle_id)
+        );
+        const toAdd = savedScope.filter((s) => !s.circle_id || !existingCircleIds.has(s.circle_id));
+        return [...prev, ...toAdd];
+      });
+    } else if (editIndex !== null) {
+      setScopes((prev) => prev.map((s, idx) => (idx === editIndex ? savedScope : s)));
+    } else {
+      setScopes((prev) => [...prev, savedScope]);
+    }
+  };
 
   // Client-side Validation
   const validateForm = (): boolean => {
@@ -87,6 +169,9 @@ export const CreateUserPage: React.FC = () => {
   // Submit Handler
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (createUserMutation.isPending) {
+      return;
+    }
     setServerError(null);
 
     if (!validateForm()) {
@@ -94,6 +179,10 @@ export const CreateUserPage: React.FC = () => {
     }
 
     const selectedRole = rolesData?.find((r) => r.id === roleId);
+    const primaryCircleId = scopes.find((s) => s.circle_id)?.circle_id || null;
+    const primaryTeamId = scopes.find((s) => s.team_id || s.sub_department_id)?.team_id ||
+      scopes.find((s) => s.team_id || s.sub_department_id)?.sub_department_id ||
+      null;
 
     const payload: CreateUserPayload = {
       username: username.trim(),
@@ -106,17 +195,17 @@ export const CreateUserPage: React.FC = () => {
       status,
       role: selectedRole ? selectedRole.code : "VIEWER",
       role_id: Number(roleId),
-      circle_id: null,
-      sub_department_id: null,
-      team_id: null,
-      scopes: [],
+      circle_id: primaryCircleId,
+      sub_department_id: primaryTeamId,
+      team_id: primaryTeamId,
+      scopes,
     };
 
     createUserMutation.mutate(payload, {
       onSuccess: (createdUser) => {
         navigate("/users", {
           state: {
-            toastMessage: `User account '${username}' created successfully with role '${selectedRole?.name}'. Configure permissions and hierarchy boundaries in the Access Scopes tab.`,
+            toastMessage: `User account '${username.trim()}' created successfully with role '${selectedRole?.name}'.`,
             createdUserId: createdUser?.id,
           },
         });
@@ -436,61 +525,102 @@ export const CreateUserPage: React.FC = () => {
           </TextField>
         </Card>
 
-        {/* SECTION 3: Access Scopes Link Callout */}
+        {/* SECTION 3: Organization Access Scope Assignment */}
         <Card
           elevation={0}
           sx={{
-            p: 3,
+            p: 3.5,
             borderRadius: radiusTokens.md,
-            border: `1.5px dashed ${colorTokens.primary.main}`,
-            bgcolor: "rgba(21, 101, 192, 0.03)",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            flexWrap: "wrap",
-            gap: 2,
+            border: `1px solid ${colorTokens.workspace.border}`,
+            boxShadow: shadowTokens.card,
           }}
         >
-          <Box sx={{ display: "flex", alignItems: "center", gap: 2 }}>
-            <Box
+          <Box sx={{ display: "flex", alignItems: "center", justifyContent: "space-between", mb: 2, flexWrap: "wrap", gap: 2 }}>
+            <Box sx={{ display: "flex", alignItems: "center", gap: 1.5 }}>
+              <Box
+                sx={{
+                  width: 36,
+                  height: 36,
+                  borderRadius: radiusTokens.sm,
+                  bgcolor: "rgba(14, 116, 144, 0.1)",
+                  color: "#0e7490",
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                }}
+              >
+                <AccountTreeOutlinedIcon fontSize="small" />
+              </Box>
+              <Box>
+                <Typography variant="subtitle1" sx={{ fontWeight: 800, color: colorTokens.text.primary }}>
+                  3. Organization Access Scope ({scopes.length})
+                </Typography>
+                <Typography variant="caption" sx={{ color: colorTokens.text.muted }}>
+                  {isSuperAdmin
+                    ? "Optionally assign organization boundaries now or later in Access Scopes."
+                    : "Assign organization boundaries within your authorized scope (if omitted, defaults to your primary authorized branch)."}
+                </Typography>
+              </Box>
+            </Box>
+
+            <Button
+              variant="outlined"
+              size="small"
+              startIcon={<AddCircleOutlineIcon />}
+              onClick={handleOpenAddScope}
               sx={{
-                width: 44,
-                height: 44,
                 borderRadius: radiusTokens.sm,
-                bgcolor: colorTokens.primary.lighter,
+                fontWeight: 700,
+                textTransform: "none",
+                borderColor: colorTokens.primary.main,
                 color: colorTokens.primary.main,
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "center",
-                flexShrink: 0,
               }}
             >
-              <VpnKeyOutlinedIcon />
-            </Box>
-            <Box>
-              <Typography variant="subtitle2" sx={{ fontWeight: 800, color: colorTokens.text.primary }}>
-                Looking to configure Module Permissions & Organization Scope?
-              </Typography>
-              <Typography variant="caption" sx={{ color: colorTokens.text.secondary, display: "block" }}>
-                Specific module Read/Write access and geographic circle boundaries are configured in the dedicated <strong>Access Scopes</strong> tab. You will be able to assign scopes immediately after creating this account.
-              </Typography>
-            </Box>
+              + Assign Organization Scope
+            </Button>
           </Box>
-          <Button
-            variant="outlined"
-            size="small"
-            onClick={() => navigate("/permissions")}
-            sx={{
-              borderRadius: radiusTokens.sm,
-              fontWeight: 700,
-              textTransform: "none",
-              borderColor: colorTokens.primary.main,
-              color: colorTokens.primary.main,
-            }}
-          >
-            Go to Access Scopes →
-          </Button>
+
+          <Divider sx={{ mb: 2.5 }} />
+
+          {scopes.length === 0 ? (
+            <Box
+              sx={{
+                p: 3,
+                textAlign: "center",
+                bgcolor: "#F8FAFC",
+                borderRadius: radiusTokens.sm,
+                border: `1.5px dashed ${colorTokens.workspace.border}`,
+              }}
+            >
+              <Typography variant="body2" sx={{ color: colorTokens.text.secondary, fontSize: "0.85rem" }}>
+                {isSuperAdmin
+                  ? "No specific organization scope selected yet. Leave empty for unrestricted/pending scope or click Assign Organization Scope."
+                  : "No specific organization scope selected yet. Click Assign Organization Scope to choose nodes within your authorized branch, or leave empty to default to your primary scope."}
+              </Typography>
+            </Box>
+          ) : (
+            <Stack spacing={2}>
+              {scopes.map((scope, idx) => (
+                <OrganizationScopeCard
+                  key={idx}
+                  scope={scope}
+                  index={idx}
+                  onEdit={handleOpenEditScope}
+                  onRemove={handleRemoveScope}
+                />
+              ))}
+            </Stack>
+          )}
         </Card>
+
+        <OrganizationScopeDialog
+          open={scopeDialogOpen}
+          onClose={() => setScopeDialogOpen(false)}
+          onSave={handleSaveScope}
+          initialScope={editingScope}
+          editIndex={editingScopeIndex}
+          existingScopes={scopes}
+        />
 
         {/* Bottom Action Bar */}
         <Box sx={{ display: "flex", justifyContent: "flex-end", gap: 2, pt: 1, pb: 4 }}>

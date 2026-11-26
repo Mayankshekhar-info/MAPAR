@@ -18,7 +18,14 @@ class UserListView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        AuthorizationService.require(user=request.user, permission="admin.view")
+        AuthorizationService.require_any(
+            user=request.user,
+            permissions=[
+                "admin.view", "admin.create", "admin.edit", "admin.manage",
+                "users.view", "users.create", "users.edit", "users.manage",
+            ],
+            action="view",
+        )
         search = request.query_params.get("search")
         role = request.query_params.get("role")
         user_status = request.query_params.get("status")
@@ -46,7 +53,11 @@ class UserListView(APIView):
 
 
     def post(self, request):
-        AuthorizationService.require(user=request.user, permission="admin.create")
+        AuthorizationService.require_any(
+            user=request.user,
+            permissions=["admin.create", "admin.manage", "users.create", "users.manage"],
+            action="create",
+        )
         serializer = CreateUserSerializer(data=request.data)
         if not serializer.is_valid():
             return Response({"success": False, "errors": serializer.errors}, status=status.HTTP_400_BAD_REQUEST)
@@ -67,14 +78,25 @@ class UserDetailView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request, pk):
-        AuthorizationService.require(user=request.user, permission="admin.view")
+        AuthorizationService.require_any(
+            user=request.user,
+            permissions=[
+                "admin.view", "admin.edit", "admin.manage",
+                "users.view", "users.edit", "users.manage",
+            ],
+            action="view",
+        )
         detail = get_user_detail(pk, request_user=request.user)
         if not detail:
             return Response({"success": False, "detail": "User not found or access denied for this organization scope."}, status=status.HTTP_404_NOT_FOUND)
         return Response({"success": True, "user": detail})
 
     def patch(self, request, pk):
-        AuthorizationService.require(user=request.user, permission="admin.edit")
+        AuthorizationService.require_any(
+            user=request.user,
+            permissions=["admin.edit", "admin.manage", "users.edit", "users.manage"],
+            action="edit",
+        )
         serializer = UpdateUserSerializer(data=request.data)
         if not serializer.is_valid():
             return Response({"success": False, "errors": serializer.errors}, status=status.HTTP_400_BAD_REQUEST)
@@ -94,7 +116,11 @@ class UserStatusToggleView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request, pk):
-        AuthorizationService.require(user=request.user, permission="admin.edit")
+        AuthorizationService.require_any(
+            user=request.user,
+            permissions=["admin.edit", "admin.manage", "users.edit", "users.manage"],
+            action="edit",
+        )
         try:
             user = UserService.toggle_user_status(pk, admin_user=request.user)
             return Response({

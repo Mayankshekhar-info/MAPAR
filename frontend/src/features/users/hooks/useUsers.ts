@@ -27,8 +27,9 @@ export function useCreateUser() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (payload: CreateUserPayload) => usersService.createUser(payload),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: USER_KEYS.all });
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({ queryKey: USER_KEYS.all, refetchType: "all" });
+      await queryClient.invalidateQueries({ queryKey: ["scopes"], refetchType: "all" });
     },
   });
 }
@@ -38,9 +39,10 @@ export function useUpdateUser() {
   return useMutation({
     mutationFn: ({ userId, payload }: { userId: number; payload: UpdateUserPayload }) =>
       usersService.updateUser(userId, payload),
-    onSuccess: (_, vars) => {
-      queryClient.invalidateQueries({ queryKey: USER_KEYS.all });
-      queryClient.invalidateQueries({ queryKey: USER_KEYS.detail(vars.userId) });
+    onSuccess: async (_, vars) => {
+      await queryClient.invalidateQueries({ queryKey: USER_KEYS.all, refetchType: "all" });
+      await queryClient.invalidateQueries({ queryKey: USER_KEYS.detail(vars.userId) });
+      await queryClient.invalidateQueries({ queryKey: ["scopes"], refetchType: "all" });
     },
   });
 }
@@ -49,8 +51,8 @@ export function useToggleUserStatus() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (userId: number) => usersService.toggleUserStatus(userId),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: USER_KEYS.all });
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({ queryKey: USER_KEYS.all, refetchType: "all" });
     },
   });
 }

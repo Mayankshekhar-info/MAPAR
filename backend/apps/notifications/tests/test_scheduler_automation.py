@@ -1,12 +1,14 @@
 import pytest
-from datetime import datetime, time, timedelta
-from unittest.mock import patch, MagicMock
+from datetime import datetime, timedelta
+from unittest.mock import patch
 from zoneinfo import ZoneInfo
+from django.core.files.uploadedfile import SimpleUploadedFile
 from django.utils import timezone
 
 from apps.identity.models import User
 from apps.organization.models import Circle
-from apps.governance.models import GovernanceActionPoint
+from apps.governance.models import GovernanceActionPoint, GovernanceEvidence
+from apps.governance.services.governance_evidence_service import GovernanceEvidenceService
 from apps.notifications.models import (
     EmailConfiguration,
     EmailDeliveryRecord,
@@ -230,6 +232,7 @@ class TestSchedulerAutomation:
             res2 = ReminderSchedulerService.process_scheduled_reminders(
                 target_slot="Friday:10:00",
                 trigger_source="worker_2",
+                reference_dt=simulated_worker2,
             )
             # Must detect already completed and skip without sending duplicate
             assert res2.get("already_completed") is True
@@ -345,4 +348,319 @@ class TestSchedulerAutomation:
         assert dto["last_execution"]["slot_key"] == "2026-W44:Friday:10:00"
         assert dto["last_execution"]["status"] == "COMPLETED"
         assert dto["last_execution"]["sent_count"] == 3
+
+
+@pytest.mark.django_db
+class TestPendingDocumentReviewExclusion:
+    """
+    Verifies that tasks whose documents/evidence are currently Pending Review
+    are strictly excluded from all automated reminder email jobs while preserving
+    all other eligible tasks, owners, and configured schedules.
+    Uses mocked SMTP transport ONLY — zero real emails are ever triggered.
+    """
+
+    def _mock_send_factory(self):
+        def _side_effect(**kwargs):
+            rec = EmailDeliveryRecord.objects.create(
+                recipient_email=kwargs.get("recipient_email", "owner@pratap.co.in"),
+                subject=kwargs.get("subject", "Mocked Reminder"),
+                status=EmailDeliveryRecord.Status.SENT,
+                notification_type=EmailDeliveryRecord.NotificationType.TASK_REMINDER,
+                idempotency_key=kwargs.get("idempotency_key"),
+            )
+            return True, rec
+        return _side_effect
+
+    def test_1_pending_review_task_excluded_from_automated_emails(self, db, test_setup, settings, tmp_path):
+        """1. A task with Pending Review documents is excluded from automated reminders."""
+        settings.MEDIA_ROOT = str(tmp_path)
+        owner = test_setup["owner"]
+        task1 = test_setup["task1"]
+        task2 = test_setup["task2"]
+
+        # Submit evidence on task1 -> status becomes Pending Review
+        pdf = SimpleUploadedFile("proof1.pdf", b"%PDF-1.4 mock evidence", content_type="application/pdf")
+        GovernanceEvidenceService.submit_evidence(
+            action_point=task1,
+            uploaded_file=pdf,
+            title="Transformer Inspection Report",
+            description="Uploaded for manager review",
+            user=owner,
+        )
+        task1.refresh_from_db()
+        assert task1.evidence_status == GovernanceActionPoint.EvidenceStatus.PENDING_REVIEW
+
+        eligible = ReminderSchedulerService.get_eligible_unclosed_tasks()
+        eligible_ids = [t.action_id for t in eligible]
+        assert task1.action_id not in eligible_ids
+        assert task2.action_id in eligible_ids
+
+        # Also check diagnostic overview excludes pending review task
+        dto = get_schedule_overview_dto()
+        assert dto["eligible_unclosed_tasks"] == 1
+
+    def test_2_owner_with_three_tasks_one_pending_review_gets_only_other_two(self, db, test_setup, settings, tmp_path):
+        """2. An owner with three tasks, one pending review, receives an email with ONLY the other two."""
+        settings.MEDIA_ROOT = str(tmp_path)
+        circle = test_setup["circle"]
+        owner = test_setup["owner"]
+        task1 = test_setup["task1"]
+        task2 = test_setup["task2"]
+
+        task3 = GovernanceActionPoint.objects.create(
+            action_id="ACT-PB-803",
+            circle=circle,
+            owner=owner,
+            action_point="Calibrate substation protection relays",
+            status=GovernanceActionPoint.Status.OPEN,
+            priority=GovernanceActionPoint.Priority.HIGH,
+            target_closure_date=timezone.localdate() + timedelta(days=3),
+            current_target_date=timezone.localdate() + timedelta(days=3),
+        )
+
+        # Put task2 into Pending Review
+        pdf = SimpleUploadedFile("battery_proof.pdf", b"%PDF-1.4 battery proof", content_type="application/pdf")
+        GovernanceEvidenceService.submit_evidence(
+            action_point=task2,
+            uploaded_file=pdf,
+            title="Battery Bank Upgrade Proof",
+            description="Pending verification",
+            user=owner,
+        )
+
+        config = EmailConfiguration.get_solo()
+        config.reminder_schedule = {"Friday": ["10:00"]}
+        config.save()
+
+        simulated_due = datetime(2026, 11, 6, 10, 1, tzinfo=IST_TZ)
+
+        with patch.object(SMTPService, "send_html_email", side_effect=self._mock_send_factory()) as mock_send:
+            res = ReminderSchedulerService.process_due_schedules(simulated_due, trigger_source="auto_test")
+            assert res["success"] is True
+            assert res["due_slots_count"] == 1
+
+            # Exactly 1 consolidated email sent, containing only task1 and task3
+            assert mock_send.call_count == 1
+            call_kwargs = mock_send.call_args[1]
+            assert call_kwargs["recipient_email"] == owner.email
+            assert task1.action_id in call_kwargs["action_id"]
+            assert task3.action_id in call_kwargs["action_id"]
+            assert task2.action_id not in call_kwargs["action_id"]
+            assert task2.action_id not in call_kwargs["html_content"]
+            assert task2.action_id not in call_kwargs["plain_text"]
+            assert task2.action_point not in call_kwargs["html_content"]
+            assert "Total Tasks:    2" in call_kwargs["plain_text"]
+
+    def test_3_owner_with_all_tasks_pending_review_receives_no_email(self, db, test_setup, settings, tmp_path):
+        """3. An owner whose all tasks are pending review receives no automated reminder."""
+        settings.MEDIA_ROOT = str(tmp_path)
+        owner = test_setup["owner"]
+        task1 = test_setup["task1"]
+        task2 = test_setup["task2"]
+
+        for idx, t in enumerate([task1, task2], start=1):
+            GovernanceEvidenceService.submit_evidence(
+                action_point=t,
+                uploaded_file=SimpleUploadedFile(f"doc_{idx}.pdf", b"pdf bytes", content_type="application/pdf"),
+                title=f"Document {idx}",
+                description="Submitted",
+                user=owner,
+            )
+
+        config = EmailConfiguration.get_solo()
+        config.reminder_schedule = {"Friday": ["10:00"]}
+        config.save()
+        simulated_due = datetime(2026, 11, 6, 10, 2, tzinfo=IST_TZ)
+
+        with patch.object(SMTPService, "send_html_email", side_effect=self._mock_send_factory()) as mock_send:
+            res = ReminderSchedulerService.process_due_schedules(simulated_due, trigger_source="auto_test")
+            assert res["success"] is True
+            assert mock_send.call_count == 0
+            assert res["processed_slots"][0]["result"]["sent_count"] == 0
+
+    def test_4_and_5_review_completion_accepted_and_rework_follow_existing_rules(self, db, test_setup, settings, tmp_path):
+        """
+        4 & 5. Once document review completes:
+        - Accepted while still unclosed -> eligible again under existing reminder rules.
+        - Rework Required -> follows existing workflow rules (not treated as closed/approved, eligible for reminders).
+        - Resubmission back to Pending Review -> excluded again.
+        """
+        settings.MEDIA_ROOT = str(tmp_path)
+        admin = test_setup["admin"]
+        owner = test_setup["owner"]
+        task1 = test_setup["task1"]
+        task2 = test_setup["task2"]
+
+        ev1 = GovernanceEvidenceService.submit_evidence(
+            action_point=task1,
+            uploaded_file=SimpleUploadedFile("t1_v1.pdf", b"t1 bytes", content_type="application/pdf"),
+            title="Task 1 Doc",
+            description="Initial",
+            user=owner,
+        )
+        ev2 = GovernanceEvidenceService.submit_evidence(
+            action_point=task2,
+            uploaded_file=SimpleUploadedFile("t2_v1.pdf", b"t2 bytes", content_type="application/pdf"),
+            title="Task 2 Doc",
+            description="Initial",
+            user=owner,
+        )
+
+        # While both are Pending Review -> neither is eligible
+        assert ReminderSchedulerService.get_eligible_unclosed_tasks() == []
+
+        # Complete reviews: task1 -> Accepted (still WIP, not Closed), task2 -> Rework Required
+        GovernanceEvidenceService.review_evidence(ev1, "Accepted", "Verified doc", admin)
+        GovernanceEvidenceService.review_evidence(ev2, "Rework Required", "Need updated scan", admin)
+
+        task1.refresh_from_db()
+        task2.refresh_from_db()
+        assert task1.status != GovernanceActionPoint.Status.CLOSED
+        assert task1.evidence_status == GovernanceActionPoint.EvidenceStatus.ACCEPTED
+        assert task2.status != GovernanceActionPoint.Status.CLOSED
+        assert task2.evidence_status == GovernanceActionPoint.EvidenceStatus.REWORK_REQUIRED
+
+        # Both are unclosed and no longer Pending Review -> eligible in next scheduled run
+        config = EmailConfiguration.get_solo()
+        config.reminder_schedule = {"Saturday": ["09:00", "17:00"]}
+        config.save()
+        sat_morning = datetime(2026, 11, 7, 9, 1, tzinfo=IST_TZ)
+
+        with patch.object(SMTPService, "send_html_email", side_effect=self._mock_send_factory()) as mock_send:
+            res = ReminderSchedulerService.process_due_schedules(sat_morning, trigger_source="auto_test")
+            assert res["due_slots_count"] == 1
+            assert mock_send.call_count == 1
+            kwargs = mock_send.call_args[1]
+            assert task1.action_id in kwargs["action_id"]
+            assert task2.action_id in kwargs["action_id"]
+
+        # Owner resubmits task2 -> becomes Pending Review again; task1 is closed -> neither eligible
+        GovernanceEvidenceService.submit_evidence(
+            action_point=task2,
+            uploaded_file=SimpleUploadedFile("t2_v2.pdf", b"t2 v2 bytes", content_type="application/pdf"),
+            title="Task 2 Resubmission",
+            description="Fixed scan",
+            user=owner,
+        )
+        task1.status = GovernanceActionPoint.Status.CLOSED
+        task1.actual_closure_date = timezone.localdate()
+        task1.save()
+
+        sat_evening = datetime(2026, 11, 7, 17, 1, tzinfo=IST_TZ)
+        with patch.object(SMTPService, "send_html_email", side_effect=self._mock_send_factory()) as mock_send:
+            res2 = ReminderSchedulerService.process_due_schedules(sat_evening, trigger_source="auto_test")
+            assert res2["due_slots_count"] == 1
+            assert mock_send.call_count == 0
+
+    def test_6_other_owners_and_eligible_tasks_unaffected(self, db, test_setup, settings, tmp_path):
+        """6. When Owner A has all tasks Pending Review, Owner B continues receiving reminders normally."""
+        settings.MEDIA_ROOT = str(tmp_path)
+        circle = test_setup["circle"]
+        owner_a = test_setup["owner"]
+        task1 = test_setup["task1"]
+        task2 = test_setup["task2"]
+
+        # Put all of Owner A's tasks into Pending Review
+        for idx, t in enumerate([task1, task2], start=1):
+            GovernanceEvidenceService.submit_evidence(
+                action_point=t,
+                uploaded_file=SimpleUploadedFile(f"owner_a_{idx}.pdf", b"data", content_type="application/pdf"),
+                title=f"Owner A Proof {idx}",
+                description="Reviewing",
+                user=owner_a,
+            )
+
+        owner_b = User.objects.create_user(
+            username="meera_nair",
+            email="meera.nair@pratap.co.in",
+            first_name="Meera",
+            last_name="Nair",
+            role=User.Role.ACTION_OWNER,
+            circle=circle,
+        )
+        task_b = GovernanceActionPoint.objects.create(
+            action_id="ACT-PB-901",
+            circle=circle,
+            owner=owner_b,
+            action_point="Submit monthly compliance checklist",
+            status=GovernanceActionPoint.Status.OPEN,
+            priority=GovernanceActionPoint.Priority.HIGH,
+            target_closure_date=timezone.localdate() + timedelta(days=2),
+            current_target_date=timezone.localdate() + timedelta(days=2),
+        )
+
+        config = EmailConfiguration.get_solo()
+        config.reminder_schedule = {"Sunday": ["09:00"]}
+        config.save()
+        sun_due = datetime(2026, 11, 8, 9, 1, tzinfo=IST_TZ)
+
+        with patch.object(SMTPService, "send_html_email", side_effect=self._mock_send_factory()) as mock_send:
+            res = ReminderSchedulerService.process_due_schedules(sun_due, trigger_source="auto_test")
+            assert res["due_slots_count"] == 1
+            assert mock_send.call_count == 1
+            kwargs = mock_send.call_args[1]
+            assert kwargs["recipient_email"] == "meera.nair@pratap.co.in"
+            assert task_b.action_id in kwargs["action_id"]
+
+    def test_7_latest_evidence_pending_review_and_superseded_versions(self, db, test_setup, settings, tmp_path):
+        """
+        7. Verifies edge cases:
+        - Direct GovernanceEvidence row with Pending Review excludes task even if task.evidence_status wasn't synced.
+        - Superseded old v1 Pending Review does NOT block when latest v2 was reviewed Accepted.
+        - Existing default schedule slots & Celery task invocation remain unchanged.
+        """
+        settings.MEDIA_ROOT = str(tmp_path)
+        admin = test_setup["admin"]
+        owner = test_setup["owner"]
+        task1 = test_setup["task1"]
+        task2 = test_setup["task2"]
+
+        # Direct DB Pending Review row on task1 (without updating task1.evidence_status)
+        GovernanceEvidence.objects.create(
+            action_point=task1,
+            version=1,
+            title="Direct Evidence Row",
+            file=SimpleUploadedFile("direct.pdf", b"data", content_type="application/pdf"),
+            file_name="direct.pdf",
+            file_size=4,
+            submitted_by=owner,
+            status=GovernanceEvidence.Status.PENDING_REVIEW,
+        )
+
+        # Superseded v1 (left Pending Review) + v2 (reviewed Accepted) on task2
+        GovernanceEvidenceService.submit_evidence(
+            action_point=task2,
+            uploaded_file=SimpleUploadedFile("v1.pdf", b"v1", content_type="application/pdf"),
+            title="V1",
+            description="v1",
+            user=owner,
+        )
+        ev2 = GovernanceEvidenceService.submit_evidence(
+            action_point=task2,
+            uploaded_file=SimpleUploadedFile("v2.pdf", b"v2", content_type="application/pdf"),
+            title="V2",
+            description="v2",
+            user=owner,
+        )
+        GovernanceEvidenceService.review_evidence(ev2, "Accepted", "Latest version accepted", admin)
+
+        eligible_ids = [t.action_id for t in ReminderSchedulerService.get_eligible_unclosed_tasks()]
+        assert task1.action_id not in eligible_ids
+        assert task2.action_id in eligible_ids
+
+        # Verify default schedule slots remain completely unchanged
+        assert EmailConfiguration.DEFAULT_REMINDER_SCHEDULE == {
+            "Friday": ["10:00"],
+            "Saturday": ["09:00", "17:00"],
+            "Sunday": ["09:00", "13:00", "17:00"],
+        }
+
+        # Verify Celery task path also excludes Pending Review tasks cleanly
+        from apps.notifications.tasks.tasks import process_scheduled_reminders_task
+        with patch.object(SMTPService, "send_html_email", side_effect=self._mock_send_factory()) as mock_send:
+            result = process_scheduled_reminders_task(target_slot="Friday:10:00", force=True)
+            assert result["success"] is True
+            assert mock_send.call_count == 1
+            assert mock_send.call_args[1]["action_id"] == task2.action_id
+
 
