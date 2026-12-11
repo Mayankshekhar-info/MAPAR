@@ -1,23 +1,28 @@
-import pytest
 from datetime import datetime, timedelta
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
+
+import pytest
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.utils import timezone
 
-from apps.identity.models import User
-from apps.organization.models import Circle
 from apps.governance.models import GovernanceActionPoint, GovernanceEvidence
-from apps.governance.services.governance_evidence_service import GovernanceEvidenceService
+from apps.governance.services.governance_evidence_service import (
+    GovernanceEvidenceService,
+)
+from apps.identity.models import User
 from apps.notifications.models import (
     EmailConfiguration,
     EmailDeliveryRecord,
     ScheduledSlotExecution,
 )
-from apps.notifications.services.reminder_scheduler_service import ReminderSchedulerService
-from apps.notifications.services.scheduler_daemon import ScheduledReminderDaemon
 from apps.notifications.selectors.email_selectors import get_schedule_overview_dto
+from apps.notifications.services.reminder_scheduler_service import (
+    ReminderSchedulerService,
+)
+from apps.notifications.services.scheduler_daemon import ScheduledReminderDaemon
 from apps.notifications.services.smtp_service import SMTPService
+from apps.organization.models import Circle
 
 IST_TZ = ZoneInfo("Asia/Kolkata")
 
@@ -85,7 +90,7 @@ class TestSchedulerAutomation:
 
     def test_saved_schedule_loaded_dynamically(self, db):
         """1. A saved schedule in the database is immediately and dynamically loaded by the scheduler."""
-        config = EmailConfiguration.get_solo()
+        EmailConfiguration.get_solo()
         new_matrix = {
             "Monday": ["10:30"],
             "Wednesday": ["14:00"],
